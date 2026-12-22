@@ -3135,6 +3135,7 @@ function decodeYencBuffer(bodyBuffer, maxBytes) {
 }
 
 const DEFAULT_NNTP_CONN_TIMEOUT_MS = 15000;
+const NNTP_LOGIN_TIMEOUT_MS = 5000;
 
 async function createNntpClient({ host, port = 119, user, pass, useTLS = false, connTimeout }) {
   if (!NNTP) throw new Error('NNTP client unavailable');
@@ -3170,7 +3171,25 @@ async function createNntpClient({ host, port = 119, user, pass, useTLS = false, 
   client.once('error', earlyErrorHandler);
   
   await new Promise((resolve, reject) => {
+    // The nntp library stops its own timer once the socket opens, and emits no
+    // 'error' if the server stalls or hangs up during login.
+    const failLogin = (message) => {
+      clearTimeout(loginTimer);
+      client.on('error', () => {}); // ignore late errors from the dead socket
+      reject(Object.assign(new Error(message), { code: 'NNTP_LOGIN_FAILED' }));
+      try { client._socket?.destroy(); } catch (_) {}
+    };
+    const onEarlyClose = () => failLogin('NNTP connection closed during login');
+    const loginTimer = setTimeout(
+      () => failLogin(`NNTP login timed out after ${NNTP_LOGIN_TIMEOUT_MS} ms`),
+      NNTP_LOGIN_TIMEOUT_MS,
+    );
+    client.once('end', onEarlyClose);
+    client.once('close', onEarlyClose);
     client.once('ready', () => {
+      clearTimeout(loginTimer);
+      client.removeListener('end', onEarlyClose);
+      client.removeListener('close', onEarlyClose);
       // Remove the early error handler since we're about to add persistent ones
       client.removeListener('error', earlyErrorHandler);
       
@@ -3215,6 +3234,7 @@ async function createNntpClient({ host, port = 119, user, pass, useTLS = false, 
     // This error handler is for connection phase failures (DNS, TLS handshake, auth)
     // It will be removed and replaced with persistent handlers after 'ready'
     client.once('error', (err) => {
+      clearTimeout(loginTimer);
       reject(err);
     });
     
