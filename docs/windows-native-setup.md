@@ -278,6 +278,25 @@ docker rm usenetstreamer
 # Then re-run the docker run command
 ```
 
+### Updating an Older Install
+
+The command in earlier versions of this guide (with `usenetstreamer_config:/app/config`) kept the settings inside the container, so removing the container deletes them. Copy them out **before** you update:
+
+```powershell
+docker cp usenetstreamer:/usr/src/app/config/runtime-env.json .
+```
+
+If Docker says the file does not exist, your settings are already in the volume and you can update as shown above.
+
+Otherwise update, start the container with the command from Part 2 and **your old** `ADDON_SHARED_SECRET`, and put the settings back:
+
+```powershell
+docker cp runtime-env.json usenetstreamer:/data/config/
+docker restart usenetstreamer
+```
+
+You only have to do this once. The file contains your passwords, so delete it afterwards.
+
 ---
 
 ## Need Help?
