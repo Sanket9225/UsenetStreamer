@@ -66,6 +66,7 @@
   let runtimeEnvPath = null;
   let allowNewznabTestSearch = false;
   let newznabPresets = [];
+  let defaultUserAgents = {};
   let activeSortOrder = [];
   let loadedSortMode = 'quality_then_size';
 
@@ -860,11 +861,11 @@
         <summary>Advanced settings</summary>
         <div class="field-grid">
           <label>Search User-Agent
-            <input type="text" data-field="SEARCH_UA" placeholder="Prowlarr/2.4.0.5397 (ubuntu 22.04)" />
+            <input type="text" data-field="SEARCH_UA" placeholder="${defaultUserAgents.search || ''}" />
             <span class="field-hint">User-Agent sent on Newznab API search calls. Leave blank to use the default.</span>
           </label>
           <label>Download User-Agent
-            <input type="text" data-field="DOWNLOAD_UA" placeholder="SABnzbd/5.0.3" />
+            <input type="text" data-field="DOWNLOAD_UA" placeholder="${defaultUserAgents.download || ''}" />
             <span class="field-hint">User-Agent sent when downloading the NZB file (used by health checks and Infinidysk uploads). Leave blank to use the default.</span>
           </label>
           <label>Indexer Proxy (Optional)
@@ -1209,6 +1210,7 @@
       lastGlobalValues = values; // cached so profile mode can show inherited defaults
       loadedSortMode = (values.NZB_SORT_MODE || 'quality_then_size').toString().trim().toLowerCase();
       setAvailableNewznabPresets(data?.newznabPresets || []);
+      defaultUserAgents = data?.defaultUserAgents || {};
       updateVersionBadge(data?.addonVersion);
       allowNewznabTestSearch = Boolean(data?.debugNewznabSearch);
       setupNewznabRowsFromValues(values);

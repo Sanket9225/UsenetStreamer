@@ -76,6 +76,7 @@ const { maskSensitiveValues, unsentinelValues, CREDENTIAL_MASK_SENTINEL, SENSITI
 const { buildTriageNntpConfig, buildNntpServersArray } = require('./src/services/triage/nntpConfig');
 const { sanitizeStrictSearchPhrase, cleanSearchTitle, matchesStrictSearch, normaliseTitle, levenshteinRatio, titleSimilarityCheck, TITLE_SIMILARITY_THRESHOLD } = require('./src/utils/stringUtils');
 const { buildContentDisposition } = require('./src/utils/contentDisposition');
+const { getDefaultSearchUserAgent, getDefaultDownloadUserAgent } = require('./src/utils/userAgent');
 const { formatResolutionBadge, extractQualityFeatureBadges, summarizeNewznabPlan } = require('./src/utils/formatters');
 const { normalizeUsenetGroup, extractUsenetGroup, extractFileCount, parseAllowedResolutionList, parseResolutionLimitValue, isResultFromPaidIndexer, dedupeResultsByTitle, DEDUPE_MODES } = require('./src/utils/resultUtils');
 
@@ -272,6 +273,7 @@ adminApiRouter.get('/config', (req, res) => {
     runtimeEnvPath: runtimeEnv.RUNTIME_ENV_FILE,
     debugNewznabSearch: isNewznabDebugEnabled(),
     newznabPresets: newznabService.getAvailableNewznabPresets(),
+    defaultUserAgents: { search: getDefaultSearchUserAgent(), download: getDefaultDownloadUserAgent() },
     addonVersion: ADDON_VERSION,
   });
 });
