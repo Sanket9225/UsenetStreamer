@@ -117,6 +117,7 @@
   // Per-key default direction. Users can override via the toggle button.
   const SORT_DEFAULT_DIRECTIONS = {
     files: 'asc',  // legacy: fewer first
+    date: 'asc',   // sorts by age: newest first
     // everything else defaults to 'desc'
   };
   const getDefaultDirection = (key) => SORT_DEFAULT_DIRECTIONS[key] || 'desc';
@@ -864,7 +865,7 @@
           </label>
           <label>Download User-Agent
             <input type="text" data-field="DOWNLOAD_UA" placeholder="SABnzbd/5.0.3" />
-            <span class="field-hint">User-Agent sent when downloading the NZB file (used by health checks and NZBDav uploads). Leave blank to use the default.</span>
+            <span class="field-hint">User-Agent sent when downloading the NZB file (used by health checks and Infinidysk uploads). Leave blank to use the default.</span>
           </label>
           <label>Indexer Proxy (Optional)
             <input type="text" data-field="PROXY" placeholder="socks5://gluetun:8388 or http://gluetun:8888" autocomplete="new-password" />
@@ -1737,7 +1738,7 @@
       easynewsHttpsWarning.classList.toggle('hidden', !isNativeMode);
     }
 
-    // Hide NZBDav section in native mode
+    // Hide Infinidysk section in native mode
     if (nzbdavGroup) {
       nzbdavGroup.classList.toggle('hidden', isNativeMode);
     }

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Your Usenet-powered bridge between Prowlarr/NZBHydra, NZBDav, and Stremio.</strong><br />
+  <strong>Your Usenet-powered bridge between Prowlarr/NZBHydra, Infinidysk, and Stremio.</strong><br />
   Query your favorite indexers, stream directly over WebDAV, and manage it all from a friendly web dashboard.
 </p>
 
@@ -58,8 +58,8 @@
 - Optional dedupe filter (enabled by default) collapses duplicates when normalized title + Usenet group match within the publish window; keeps preferred result by paid indexer, then lower file count.
 - A single per-quality cap (e.g., 4) keeps only the first few results for each resolution before falling back to the next tier.
 
-### ⚡ Instant Streams from NZBDav
-- Completed NZBDav jobs are recognized automatically and surfaced with a ⚡ tag.
+### ⚡ Instant Streams from Infinidysk
+- Completed Infinidysk jobs are recognized automatically and surfaced with a ⚡ tag.
 - Instant streams are floated to the top of the list so you can start watching immediately.
 
 ### 🔌 Built-in Easynews Indexer
@@ -70,7 +70,7 @@
 ### 🩺 NNTP Health Checks
 - Optional triage downloads a handful of NZBs, inspects archive contents, and flags bad uploads before Stremio sees them.
 - Archive checks are used to peek inside NZBs and verify two things before selection:
-  1) the archive format is supported by NZBDav
+  1) Infinidysk can stream the archive (uncompressed RAR or 7z, also nested; not compressed ones, not ZIP)
   2) playable video files are present in the payload
 - Decisions are cached per download URL and per normalized title, so later requests inherit health verdicts instantly.
 
@@ -86,8 +86,8 @@
 2. **Indexer search:** UsenetStreamer plans IMDb/TMDb/TVDb/anime-ID searches plus fallbacks and queries Prowlarr/NZBHydra simultaneously.
 3. **Release parsing:** Titles are normalized for resolution, size, and language; oversize files above your cap are dropped.
 4. **Triage & caching (optional):** Health checks sample NZBs via NNTP; decisions and NZBs are cached.
-5. **NZBDav streaming:** Chosen NZBs feed NZBDav, which exposes a WebDAV stream back to Stremio.
-6. **Instant detection:** Completed NZBDav jobs are matched by normalized title and tagged ⚡ for instant playback.
+5. **Infinidysk streaming:** Chosen NZBs feed Infinidysk, which exposes a WebDAV stream back to Stremio.
+6. **Instant detection:** Completed Infinidysk jobs are matched by normalized title and tagged ⚡ for instant playback.
 
 ---
 
@@ -130,7 +130,37 @@ services:
       - ./usenetstreamer-config:/data/config
 ```
 
-Then browse to `https://your-domain/super-secret-token/admin/` to enter your credentials. The `CONFIG_DIR` variable tells the addon to store `runtime-env.json` under the mounted path so your admin settings survive container recreations. The container ships with Node 20, exposes port 7000, and supports both `linux/amd64` and `linux/arm64` thanks to `buildx`.
+Then browse to `https://your-domain/super-secret-token/admin/` to enter your credentials. The `CONFIG_DIR` variable tells the addon to store `runtime-env.json` under the mounted path so your admin settings survive container recreations. The container ships with Node 22, exposes port 7000, and supports both `linux/amd64` and `linux/arm64` thanks to `buildx`.
+
+### Infinidysk (the streaming server)
+
+Outside Stremio's native mode, UsenetStreamer hands each NZB to a streaming server. Use [Infinidysk](https://github.com/infinidysk/infinidysk), the successor of NZBDav. UsenetStreamer only needs its WebDAV, so it runs without the FUSE mount and the extra permissions that needs:
+
+```yaml
+services:
+  infinidysk:
+    image: ghcr.io/infinidysk/infinidysk-next:latest
+    container_name: infinidysk
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PUID: 1000
+      PGID: 1000
+      INFINIDYSK__MOUNT__FUSE: "false"
+    volumes:
+      - ./infinidysk:/config
+```
+
+Open port 3000, create the admin account and add your Usenet provider. Then fill in the Infinidysk section of the UsenetStreamer dashboard:
+
+| UsenetStreamer | Where to find it |
+| --- | --- |
+| URL and WebDAV URL | The address of Infinidysk, e.g. `http://infinidysk:3000` |
+| API key | Infinidysk: Settings → Automation → Download client → Connection |
+| WebDAV username and password | Infinidysk: Settings → Platform → WebDAV |
+
+**Still on NZBDav?** It keeps working with the same settings, but it is outdated. [Infinidysk's upgrade guide](https://www.infinidysk.com/v2/upgrade/) brings over your library, API key and WebDAV login. In UsenetStreamer you then only change the two URLs, and only if the address changed. The setting names still start with `NZBDAV_`, so existing setups keep working.
 
 ### Reverse proxy & HTTPS
 
@@ -143,7 +173,7 @@ Stremio requires HTTPS. Place Nginx/Caddy/Traefik in front of the addon, termina
 Prefer a hand-held walkthrough? Read [`docs/beginners-guide.md`](docs/beginners-guide.md) for a soup-to-nuts tutorial that covers:
 
 - Picking a Usenet provider + indexer, spinning up a VPS, and installing Docker.
-- Deploying Prowlarr, NZBDav, and UsenetStreamer with a single `docker compose` file.
+- Deploying Prowlarr, Infinidysk, and UsenetStreamer with a single `docker compose` file.
 - Opening firewall ports, wiring DuckDNS, and configuring Caddy for HTTPS the beginner way.
 
 Refer to that guide whenever you need a step-by-step checklist; the rest of this README focuses on day-to-day usage details.
@@ -153,7 +183,7 @@ Refer to that guide whenever you need a step-by-step checklist; the rest of this
 Visit `https://your-addon-domain/<token>/admin/` to:
 
 - Load and edit every runtime setting with validation and helpful hints.
-- Trigger connection tests for indexer manager, NZBDav, and NNTP provider.
+- Trigger connection tests for indexer manager, Infinidysk, and NNTP provider.
 - Copy the ready-to-use manifest URL right after saving.
 - Restart the addon safely once changes are persisted.
 
@@ -168,7 +198,7 @@ The dashboard and stream routes are protected by secret tokens. Rotate secrets/t
 - **Addon security + routing:** `ADDON_BASE_URL` (HTTPS), `ADDON_SHARED_SECRET` (required), optional `ADDON_STREAM_TOKEN` (separate stream token).
 - **Sorting + filtering:** `NZB_SORT_MODE` (legacy/back-compat), `NZB_SORT_ORDER` (priority chain, default `quality,size,files`), `NZB_PREFERRED_LANGUAGE`, `NZB_DEDUP_ENABLED`, `NZB_MAX_RESULT_SIZE_GB`, `NZB_ALLOWED_RESOLUTIONS`, `NZB_RESOLUTION_LIMIT_PER_QUALITY`, `NZB_RELEASE_EXCLUSIONS`.
 - **Stream naming:** `NZB_DISPLAY_NAME_PATTERN`, `NZB_NAMING_PATTERN` with token-list support (`title`, `stream_quality`, `source`, `codec`, `group`, `size`, `files`, `date`, `languages`, `indexer`, `health`, etc.).
-- **NZBDav:** `NZBDAV_URL`, `NZBDAV_API_KEY`, WebDAV credentials, category controls, and history/cache options.
+- **Infinidysk:** `NZBDAV_URL`, `NZBDAV_API_KEY`, WebDAV credentials, category controls, and history/cache options.
 - **Easynews:** `EASYNEWS_ENABLED`, `EASYNEWS_USERNAME`, `EASYNEWS_PASSWORD`, optional size/text-mode flags.
 - **TMDb/TVDb/anime metadata assist:** `TMDB_ENABLED`, `TMDB_API_KEY`, `TMDB_SEARCH_MODE` (`english_only` / `english_and_regional`), `TMDB_SEARCH_LANGUAGES`, `TVDB_ENABLED`, `TVDB_API_KEY`, plus built-in anime ID mapping support.
 - **Stream protection + health checks:** `NZB_STREAM_PROTECTION`, `NZB_AUTO_ADVANCE_STRATEGY`, `NZB_SMART_PLAY_MODE`, and `NZB_TRIAGE_*` NNTP/triage controls.
@@ -185,12 +215,12 @@ See `.env.example` for the complete list and defaults.
 - Matching releases get a ⭐ tag plus `🌐 <Language>` badges, but non-matching streams stay available.
 
 ### Instant cache awareness
-- Completed NZBDav titles and still-mounted NZBs are resolved by normalized titles.
+- Completed Infinidysk titles and still-mounted NZBs are resolved by normalized titles.
 - Instant streams jump to the top of the response and are logged in Stremio metadata (`cached`, `cachedFromHistory`).
 
 ### Health triage decisions
 - Triage can mark NZBs `✅ verified`, `⚠️ unverified`, or `🚫 blocked`, reflected in stream tags.
-- Approved samples optionally store NZB payloads in memory, letting NZBDav mount them without re-fetching.
+- Approved samples optionally store NZB payloads in memory, letting Infinidysk mount them without re-fetching.
 
 ### Stream protection modes
 - **None** — no health checks, no auto-advance.

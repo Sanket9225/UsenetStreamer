@@ -4,7 +4,7 @@
 >
 > This guide requires only **one terminal command** - everything else is done through a user-friendly web interface!
 
-This guide walks you through setting up UsenetStreamer on Windows using Docker Desktop. This setup uses **Windows Native Mode** which streams NZBs directly through Stremio v5 without needing NZBDav or SABnzbd.
+This guide walks you through setting up UsenetStreamer on Windows using Docker Desktop. This setup uses **Stremio Native Mode**, which streams NZBs directly through Stremio v5 without needing Infinidysk or SABnzbd.
 
 ## Requirements
 
@@ -62,7 +62,8 @@ docker run -d `
   --name usenetstreamer `
   --restart unless-stopped `
   -p 7000:7000 `
-  -v usenetstreamer_config:/app/config `
+  -v usenetstreamer_config:/data/config `
+  -e CONFIG_DIR=/data/config `
   -e STREAMING_MODE=native `
   -e ADDON_BASE_URL=http://localhost:7000 `
   -e ADDON_SHARED_SECRET=MySecretToken123 `
@@ -77,7 +78,7 @@ This will:
 - Set it to auto-restart on boot
 - Save your configuration so it persists after updates
 - Expose port 7000 for the addon
-- Enable Windows Native streaming mode
+- Enable Stremio Native Mode
 - Protect your admin panel with a token
 
 ### Step 3: Verify Container is Running
@@ -98,13 +99,13 @@ You should see `usenetstreamer` in the list with status "Up".
 
 1. Open your web browser
 2. Go to: **http://localhost:7000/admin**
-3. In the **"Change Token"** field, enter the token you set in the docker command (e.g., `MySecretToken123`)
+3. In the **"Admin Token"** field, enter the token you set in the docker command (e.g., `MySecretToken123`)
 4. Click **"Load Configuration"**
 
 ### Step 2: Configure Streaming Mode
 
 1. At the top of the configuration page, find **"Streaming Mode"**
-2. Select **"Windows Native Mode (Stremio v5 Desktop)"**
+2. Select **"Stremio Native Mode"**
 3. You'll see a notice that Prowlarr/NZBHydra are disabled in this mode
 
 ### Step 3: Add Your Newznab Indexer
@@ -168,7 +169,7 @@ These credentials are used for both health checking NZBs AND for streaming in na
 **Option B: Manual Install**
 1. In Stremio, go to **Settings** → **Addons**
 2. Click the search bar or "Add Addon" button
-3. Paste this URL: `http://localhost:7000/manifest.json`
+3. Paste the manifest URL that the admin panel shows after saving (it contains your stream token)
 4. Click **Install**
 
 ### Step 3: Verify Installation
@@ -213,9 +214,9 @@ Change to a different port:
 ```powershell
 docker stop usenetstreamer
 docker rm usenetstreamer
-docker run -d --name usenetstreamer --restart unless-stopped -p 7001:7000 -e STREAMING_MODE=native -e ADDON_BASE_URL=http://localhost:7001 ghcr.io/sanket9225/usenetstreamer:latest
+docker run -d --name usenetstreamer --restart unless-stopped -p 7001:7000 -v usenetstreamer_config:/data/config -e CONFIG_DIR=/data/config -e STREAMING_MODE=native -e ADDON_BASE_URL=http://localhost:7001 -e ADDON_SHARED_SECRET=MySecretToken123 ghcr.io/sanket9225/usenetstreamer:latest
 ```
-Then use `http://localhost:7001` everywhere.
+Then use `http://localhost:7001` everywhere, also as **"Public Base URL"** in the admin panel.
 
 ### Streams Not Playing
 

@@ -71,7 +71,7 @@
           <input id="profileNameInput" type="text" placeholder="Profile name" maxlength="64" />
           <button type="button" id="deleteProfileBtn" class="secondary">Delete</button>
         </div>
-        <p class="hint" id="profileHint">Profiles share all credentials, indexers, NZBDav and NNTP settings. They only override sorting/filtering, naming, stream protection, streaming mode, catalog, and addon name. Each profile installs as its own Stremio addon at <code>/&lt;token&gt;/&lt;profile&gt;/manifest.json</code>.</p>
+        <p class="hint" id="profileHint">Profiles share all credentials, indexers, Infinidysk and NNTP settings. They only override sorting/filtering, naming, stream protection, streaming mode, catalog, and addon name. Each profile installs as its own Stremio addon at <code>/&lt;token&gt;/&lt;profile&gt;/manifest.json</code>.</p>
         <p class="hint hidden" id="profileMultiInstallWarning">⚠️ <strong>Install only one profile per Stremio account.</strong> Stremio queries every installed addon on each title, so adding two profiles to the same account runs this addon twice per request — duplicating searches and triage, and slowing results. Use different profiles on different Stremio accounts or devices.</p>
         <p class="hint hidden" id="profileInstallHint"></p>
       </div>
@@ -81,7 +81,7 @@
           <div class="field-grid">
             <label class="wide-field streaming-mode-field">
               <select name="STREAMING_MODE" id="streamingModeSelect">
-                <option value="nzbdav">NZBDav Mode (All Platforms)</option>
+                <option value="nzbdav">Infinidysk Mode (All Platforms)</option>
                 <option value="native">Stremio Native Mode (Stremio v5: desktop, Android TV &amp; mobile)</option>
               </select>
               <span class="field-hint" id="streamingModeHint">Applies on save — no restart needed. Switching mode changes the addon ID, so you may need to re-add the addon in Stremio.</span>
@@ -89,7 +89,7 @@
           </div>
           <div id="nativeModeNotice" class="info-box hidden">
             <strong>⚡ Stremio Native Mode</strong>
-            <p>Streams NZBs directly using your NNTP provider credentials. No NZBDav required. Requires Stremio v5 (desktop, Android TV, and Android mobile).</p>
+            <p>Streams NZBs directly using your NNTP provider credentials. No Infinidysk required. Requires Stremio v5 (desktop, Android TV, and Android mobile).</p>
             <p>💡 <b>Recommended:</b> set Stream Protection (below) to “Upfront Health Check”. Native mode plays NZBs directly, so a dead or incomplete NZB just fails in the player — an upfront health check verifies each stream before it's shown.</p>
             <!-- HTTP-only constraints: shown when ADDON_BASE_URL is not HTTPS. On
                  HTTP the addon must hand Stremio the indexer's direct link, so the
@@ -715,16 +715,17 @@ health'></textarea>
         </section>
 
         <section class="group" id="nzbdavGroup">
-          <h3>NZBDav Connection</h3>
+          <h3>Infinidysk Connection</h3>
+          <p class="hint"><a href="https://github.com/infinidysk/infinidysk" target="_blank" rel="noopener noreferrer">Infinidysk</a> is the successor of NZBDav. Still on NZBDav? It keeps working with these same settings, but it is outdated: see <a href="https://www.infinidysk.com/v2/upgrade/" target="_blank" rel="noopener noreferrer">how to upgrade</a>.</p>
           <div class="field-grid">
-            <label>NZBDav URL
-              <input name="NZBDAV_URL" type="url" placeholder="http://your-lan-ip:3000 or http://nzbdav:3000" />
+            <label>Infinidysk URL
+              <input name="NZBDAV_URL" type="url" placeholder="http://your-lan-ip:3000 or http://infinidysk:3000" />
             </label>
-            <label>NZBDav API Key
+            <label>Infinidysk API Key
               <input name="NZBDAV_API_KEY" type="password" autocomplete="new-password" />
             </label>
             <label>WebDAV URL
-              <input name="NZBDAV_WEBDAV_URL" type="url" placeholder="http://your-lan-ip:3000 or http://nzbdav:3000" />
+              <input name="NZBDAV_WEBDAV_URL" type="url" placeholder="http://your-lan-ip:3000 or http://infinidysk:3000" />
             </label>
             <label>WebDAV User
               <input name="NZBDAV_WEBDAV_USER" type="text" />
@@ -750,7 +751,7 @@ health'></textarea>
 
         <section class="group" id="stremioCatalogGroup" data-profile-section="Stremio Catalog">
           <h3>Stremio Catalog</h3>
-          <p class="hint">Adds a "Completed NZBs" catalog inside Stremio so you can browse and replay items already downloaded to NZBDav. Titles and posters are enriched via TMDb when configured.</p>
+          <p class="hint">Adds a "Completed NZBs" catalog inside Stremio so you can browse and replay items already downloaded to Infinidysk. Titles and posters are enriched via TMDb when configured.</p>
           <div class="field-grid">
             <label>Completed Catalog Items
               <input name="NZBDAV_HISTORY_CATALOG_LIMIT" type="number" min="0" max="200" placeholder="100" />
@@ -777,7 +778,7 @@ health'></textarea>
             <label id="autoAdvanceStrategyLabel">Auto-Advance Backup Strategy
               <select name="NZB_AUTO_ADVANCE_STRATEGY" id="autoAdvanceStrategySelect">
                 <option value="on-demand">Slower failover — next NZB queued only when current one fails</option>
-                <option value="prequeue">Faster failover — keeps 1 backup pre-processed in NZBDav</option>
+                <option value="prequeue">Faster failover — keeps 1 backup pre-processed in Infinidysk</option>
               </select>
             </label>
             -->
@@ -807,37 +808,37 @@ health'></textarea>
               <tbody>
                 <tr>
                   <td><strong>No Protection</strong></td>
-                  <td>Plays the stream you click directly. If the NZB has missing articles, NZBDav shows a failure video.</td>
+                  <td>Plays the stream you click directly. If the NZB has missing articles, Infinidysk shows a failure video.</td>
                   <td>⚡ Instant</td>
-                  <td>No safety net — broken NZBs show a failure screen. Stream links stay valid as long as the file exists in NZBDav.</td>
+                  <td>No safety net — broken NZBs show a failure screen. Stream links stay valid as long as the file exists in Infinidysk.</td>
                 </tr>
                 <tr>
                   <td><strong>Auto-Advance Only</strong></td>
-                  <td>If the stream you click fails in NZBDav, the addon automatically advances to and plays the next available NZB. No health badges are shown.</td>
+                  <td>If the stream you click fails in Infinidysk, the addon automatically advances to and plays the next available NZB. No health badges are shown.</td>
                   <td>⚡ Instant start, slow failover</td>
-                  <td>If the one you click fails, the addon plays the very next result per your sorting. Auto-advance can take 5–30s while NZBDav processes the next NZB, depending on file size. Not suitable for large files. Sessions expire when you save config changes.</td>
+                  <td>If the one you click fails, the addon plays the very next result per your sorting. Auto-advance can take 5–30s while Infinidysk processes the next NZB, depending on file size. Not suitable for large files. Sessions expire when you save config changes.</td>
                 </tr>
                 <tr>
                   <td><strong>Upfront Health Check</strong></td>
                   <td>Spends 5–10 seconds verifying NZBs before returning results. Streams show ✅ (verified), ⚠️ (unverified), or 🚫 (blocked) badges — you play exactly what you see.</td>
                   <td>🕐 5–10s before results, depending on your indexer speeds</td>
-                  <td>Slower initial load. You always know what's healthy before clicking. Stream links stay valid as long as the file exists in NZBDav.</td>
+                  <td>Slower initial load. You always know what's healthy before clicking. Stream links stay valid as long as the file exists in Infinidysk.</td>
                 </tr>
                 <tr>
                   <td><strong>Upfront Health Check + Auto-Advance</strong></td>
-                  <td>Same upfront health check with badges. In the rare case a verified NZB still fails in NZBDav, the addon automatically advances to the next healthy stream.</td>
+                  <td>Same upfront health check with badges. In the rare case a verified NZB still fails in Infinidysk, the addon automatically advances to the next healthy stream.</td>
                   <td>🕐 5–10s before results, depending on your indexer speeds</td>
                   <td>Best of both — badges for visibility, auto-advance for safety. Slightly slower initial load.</td>
                 </tr>
                 <tr>
                   <td><strong>BG Health Check + Smart Play</strong></td>
-                  <td>Health checks run in the background while results load instantly. The "🎯 Smart Play" stream at the top picks the first verified NZB. Normal streams play exactly what you click — no auto-advance, no surprises. If a normal stream fails, you see the failure screen. Badges populate instantly on subsequent requests from cache. Stream links stay valid as long as the file exists in NZBDav.</td>
+                  <td>Health checks run in the background while results load instantly. The "🎯 Smart Play" stream at the top picks the first verified NZB. Normal streams play exactly what you click — no auto-advance, no surprises. If a normal stream fails, you see the failure screen. Badges populate instantly on subsequent requests from cache. Stream links stay valid as long as the file exists in Infinidysk.</td>
                   <td>⚡ Instant results, fastest playback start time</td>
                   <td>You always play what you click. Use this if you are picky about what you play. Only Smart Play itself has built-in auto-advance to the next verified NZB.</td>
                 </tr>
                 <tr>
                   <td><strong>BG Health Check + Smart Play + Auto-Advance</strong></td>
-                  <td>Same as above, plus auto-advance on all streams. If any stream you click fails in NZBDav, the addon automatically advances to the next available NZB. Smart Play also has its own auto-advance. Badges populate instantly on subsequent requests from cache.</td>
+                  <td>Same as above, plus auto-advance on all streams. If any stream you click fails in Infinidysk, the addon automatically advances to the next available NZB. Smart Play also has its own auto-advance. Badges populate instantly on subsequent requests from cache.</td>
                   <td>⚡ Instant results, fastest playback start time</td>
                   <td>Maximum protection — you almost never see a failure screen. If the one you click fails, the addon plays the very next verified result per your sorting. Sessions expire when you save config changes.</td>
                 </tr>
@@ -857,11 +858,11 @@ health'></textarea>
               <tbody>
                 <tr>
                   <td><strong>ON</strong></td>
-                  <td>With Smart Play, the fastest-verified NZB is queued to NZBDav immediately. Without Smart Play, the top result is pre-downloaded before you click. Speeds up playback for the top result but may delay other results if NZBDav is busy processing the pre-cached file.</td>
+                  <td>With Smart Play, the fastest-verified NZB is queued to Infinidysk immediately. Without Smart Play, the top result is pre-downloaded before you click. Speeds up playback for the top result but may delay other results if Infinidysk is busy processing the pre-cached file.</td>
                 </tr>
                 <tr>
                   <td><strong>OFF</strong></td>
-                  <td>Nothing is queued until you click. Your click gets NZBDav's full attention.</td>
+                  <td>Nothing is queued until you click. Your click gets Infinidysk's full attention.</td>
                 </tr>
               </tbody>
             </table>
@@ -913,7 +914,7 @@ health'></textarea>
             </label>
             <label>Max Usenet Connections
               <input name="NZB_TRIAGE_MAX_CONNECTIONS" type="number" min="2" max="12" step="1" data-health-required="true" />
-              <span class="field-hint">Choose between 4 and 12. <strong>Ensure the combined total of these connections plus any NZBDav connections stays within your provider's max.</strong></span>
+              <span class="field-hint">Choose between 4 and 12. <strong>Ensure the combined total of these connections plus any Infinidysk connections stays within your provider's max.</strong></span>
             </label>
 
           </div>

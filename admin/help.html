@@ -242,7 +242,7 @@
             <li><a href="#stream-protection">Stream Protection</a></li>
             <li><a href="#smart-play">Smart Play</a></li>
             <li class="toc-section-title">Setup</li>
-            <li><a href="#nzbdav">NZBDav</a></li>
+            <li><a href="#nzbdav">Infinidysk</a></li>
             <li><a href="#metadata">Metadata (TMDb / TVDB)</a></li>
             <li><a href="#tokens">Tokens &amp; Security</a></li>
           </ul>
@@ -269,7 +269,7 @@
             <span class="flow-arrow">→</span>
             <span class="flow-node">Stremio stream list</span>
           </div>
-          <p>When you pick a stream, the NZB is sent to your download client (NZBDav or directly to your NNTP provider in Native Mode), which downloads and decodes the file so Stremio can play it.</p>
+          <p>When you pick a stream, the NZB is sent to your download client (Infinidysk or directly to your NNTP provider in Native Mode), which downloads and decodes the file so Stremio can play it.</p>
         </section>
 
         <hr class="section-divider" />
@@ -280,15 +280,15 @@
           <p>There are two ways the addon can send content to Stremio:</p>
           <div class="option-grid">
             <div class="option-card">
-              <span class="option-name">NZBDav Mode <span class="badge badge-green">All platforms</span></span>
-              <span class="option-desc">The addon pushes each NZB to <strong>NZBDav</strong>, which downloads and exposes the file over WebDAV. Stremio then streams from that WebDAV URL. Works on every platform — web, mobile, TV.</span>
+              <span class="option-name">Infinidysk Mode <span class="badge badge-green">All platforms</span></span>
+              <span class="option-desc">The addon pushes each NZB to <strong>Infinidysk</strong>, which downloads and exposes the file over WebDAV. Stremio then streams from that WebDAV URL. Works on every platform — web, mobile, TV.</span>
             </div>
             <div class="option-card">
               <span class="option-name">Stremio Native Mode <span class="badge badge-blue">Stremio v5: desktop, Android TV &amp; mobile</span></span>
-              <span class="option-desc">The addon streams the NZB content <em>directly</em> using your NNTP credentials — no NZBDav required. Requires Stremio v5 (desktop — Windows/Mac/Linux — plus Android TV and Android mobile). Does not work with Prowlarr/NZBHydra — use Direct Newznab indexers only.</span>
+              <span class="option-desc">The addon streams the NZB content <em>directly</em> using your NNTP credentials — no Infinidysk required. Requires Stremio v5 (desktop — Windows/Mac/Linux — plus Android TV and Android mobile). Does not work with Prowlarr/NZBHydra — use Direct Newznab indexers only.</span>
             </div>
           </div>
-          <div class="tip-box"><strong>Not sure which to pick?</strong> Use NZBDav Mode — it works everywhere and requires less setup on the Stremio side.</div>
+          <div class="tip-box"><strong>Not sure which to pick?</strong> Use Infinidysk Mode — it works everywhere and requires less setup on the Stremio side.</div>
         </section>
 
         <hr class="section-divider" />
@@ -533,16 +533,17 @@
 
         <hr class="section-divider" />
 
-        <!-- NZBDav -->
+        <!-- Infinidysk -->
         <section class="card help-section" id="nzbdav">
-          <h2>NZBDav</h2>
-          <p>NZBDav is a separate application you run alongside UsenetStreamer. It receives NZB files from the addon, downloads them from Usenet, and exposes the decoded video file over WebDAV so Stremio can stream it directly.</p>
+          <h2>Infinidysk</h2>
+          <p>Infinidysk is a separate application you run alongside UsenetStreamer. It receives NZB files from the addon, downloads them from Usenet, and exposes the decoded video file over WebDAV so Stremio can stream it directly.</p>
+          <p><a href="https://github.com/infinidysk/infinidysk" target="_blank" rel="noopener noreferrer">Infinidysk</a> is the successor of NZBDav. NZBDav still works with these same settings, but it is outdated: <a href="https://www.infinidysk.com/v2/upgrade/" target="_blank" rel="noopener noreferrer">Infinidysk's upgrade guide</a> brings over your library, API key and WebDAV login.</p>
           <ul>
-            <li><strong>NZBDav URL</strong> — the address of your NZBDav instance (e.g. <code>http://localhost:3000</code>). This is used by the addon to push NZB files to NZBDav.</li>
-            <li><strong>API Key</strong> — from NZBDav's settings, used to authenticate push requests from the addon</li>
-            <li><strong>WebDAV URL / User / Pass</strong> — how Stremio connects to NZBDav to stream the file after it's downloaded. In most setups this is the same URL as the NZBDav URL above — only change it if you've configured NZBDav to serve WebDAV on a different address or port.</li>
-            <li><strong>Category</strong> — optional label applied to downloads inside NZBDav, used to organise them. The addon appends <code>_MOVIE</code> or <code>_TV</code> automatically based on content type</li>
-            <li><strong>History Catalog Limit</strong> — controls how many recently completed NZBDav downloads appear in your Stremio catalog for instant playback. Raising this shows more of your download history directly in Stremio without re-downloading.</li>
+            <li><strong>Infinidysk URL</strong> — the address of your Infinidysk instance (e.g. <code>http://localhost:3000</code>). This is used by the addon to push NZB files to Infinidysk.</li>
+            <li><strong>API Key</strong> — in Infinidysk under Settings → Automation → Download client → Connection, used to authenticate push requests from the addon</li>
+            <li><strong>WebDAV URL / User / Pass</strong> — how the addon reads the file from Infinidysk. User and password are in Infinidysk under Settings → Platform → WebDAV. In most setups this is the same URL as the Infinidysk URL above — only change it if you've configured Infinidysk to serve WebDAV on a different address or port.</li>
+            <li><strong>Category</strong> — optional label applied to downloads inside Infinidysk, used to organise them. The addon appends <code>_MOVIE</code> or <code>_TV</code> automatically based on content type</li>
+            <li><strong>History Catalog Limit</strong> — controls how many recently completed Infinidysk downloads appear in your Stremio catalog for instant playback. Raising this shows more of your download history directly in Stremio without re-downloading.</li>
           </ul>
         </section>
 

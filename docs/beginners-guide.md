@@ -53,7 +53,7 @@ id
 Note the `uid=` and `gid=` values and reuse them anywhere this guide mentions `PUID`/`PGID`.
 
 ```bash
-mkdir -p ~/usenetstack/{nzbdav,usenetstreamer-config}
+mkdir -p ~/usenetstack/{infinidysk,usenetstreamer-config}
 mkdir -p ~/usenetstack/prowlarr  # only if you still plan to run Prowlarr/NZBHydra locally
 cd ~/usenetstack
 ```
@@ -61,51 +61,43 @@ cd ~/usenetstack
 ## 4. Create `docker-compose.yml`
 
 ```yaml
-version: "3.9"
-
 services:
-  nzbdav:
-    image: nzbdav/nzbdav:alpha
-    container_name: nzbdav
+  infinidysk:
+    image: ghcr.io/infinidysk/infinidysk-next:latest
+    container_name: infinidysk
     restart: unless-stopped
     ports:
       - "3000:3000"
     environment:
-      - PUID=1000
-      - PGID=1000
+      PUID: 1000
+      PGID: 1000
+      INFINIDYSK__MOUNT__FUSE: "false"  # UsenetStreamer only needs WebDAV
     volumes:
-      - ./nzbdav:/config
+      - ./infinidysk:/config
 
   usenetstreamer:
     image: ghcr.io/sanket9225/usenetstreamer:latest
     container_name: usenetstreamer
     restart: unless-stopped
     depends_on:
-      - nzbdav
+      - infinidysk
     ports:
       - "7000:7000"
     environment:
       ADDON_SHARED_SECRET: Enter-some-random-string-here-as-token
       ADDON_BASE_URL: https://your-duckdns-subdomain.duckdns.org/
-      NZBDAV_URL: http://nzbdav:3000
-      NZBDAV_WEBDAV_URL: http://nzbdav:3000
+      NZBDAV_URL: http://infinidysk:3000
+      NZBDAV_WEBDAV_URL: http://infinidysk:3000
       CONFIG_DIR: /data/config
     volumes:
       - ./usenetstreamer-config:/data/config
 
 # Notes:
-# - Keep `ADDON_BASE_URL` secret-free; the addon automatically appends `/your-secret/` when serving manifests.
+# - Keep `ADDON_BASE_URL` secret-free; the addon adds the stream token to the manifest URL by itself.
+# - The `NZBDAV_*` names come from NZBDav, the predecessor of Infinidysk.
 # - All API keys, Easynews credentials, and direct Newznab endpoints can be entered later via the admin dashboard.
 # - Want to keep Prowlarr/NZBHydra? Add another service block and set `INDEXER_MANAGER_URL`/`API_KEY` env vars.
 # - `CONFIG_DIR` tells UsenetStreamer to persist `runtime-env.json` under `/data/config`, which is the host bind mount you just created.
-```
-
-### `.env` for secrets
-
-```bash
-cat <<'EOF' > .env
-ADDON_SECRET=$(cat .shared-secret)
-EOF
 ```
 
 ## 5. Launch the Stack
@@ -117,9 +109,12 @@ docker compose up -d
 
 Visit the services:
 
-- `http://your-vps-ip:3000` – configure NZBDav: add your Usenet provider credentials, set up WebDAV username/password, and note its API URL for later.
-- `http://your-vps-ip:7000/<ADDON_SECRET>/admin/` – log in and:
-  - Paste your NZBDav API/WebDAV info (test the connection button).
+- `http://your-vps-ip:3000` – set up Infinidysk:
+  - Create the admin account right away. Until you do, anyone who finds the page can create it.
+  - Add your Usenet provider.
+  - Note the API key (**Settings → Automation → Download client → Connection**) and the WebDAV username and password (**Settings → Platform → WebDAV**).
+- `http://your-vps-ip:7000/<ADDON_SHARED_SECRET>/admin/` – log in and:
+  - Paste the Infinidysk API key and WebDAV login, then test the connection.
   - Either enter Easynews credentials or add direct Newznab endpoints via the built-in presets.
   - Optional: if you still run Prowlarr/NZBHydra somewhere, fill in its URL/API key and toggle whichever indexers you want shared.
 
@@ -174,8 +169,12 @@ sudo systemctl reload caddy
 
 ## 9. Final Checklist
 
-- Update `INDEXER_MANAGER_API_KEY`, NZBDav credentials, and `ADDON_BASE_URL` inside the UsenetStreamer dashboard (now reachable at your DuckDNS URL).
+- Update `INDEXER_MANAGER_API_KEY`, Infinidysk credentials, and `ADDON_BASE_URL` inside the UsenetStreamer dashboard (now reachable at your DuckDNS URL).
 - Run the **Connection Tests** tab to confirm every service is reachable.
-- Add `https://mystreamer.duckdns.org/super-secret-token/manifest.json` inside Stremio.
+- Press **Save Changes**, then use the install buttons or copy the manifest URL shown there into Stremio. It contains your stream token, so do not share it.
 
-Need more help? Jump into [Discord](https://discord.gg/NJsprZyz) and share screenshots/logs.
+## Moving from NZBDav
+
+NZBDav is outdated, and Infinidysk is its successor. [Infinidysk's upgrade guide](https://www.infinidysk.com/v2/upgrade/) brings over your library, API key and WebDAV login. Afterwards, change the two URLs in the UsenetStreamer dashboard if the container has a new name. Everything else stays as it is.
+
+Need more help? Jump into [Discord](https://discord.gg/tUwNjXSZZN) and share screenshots/logs.
