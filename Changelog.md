@@ -4,12 +4,12 @@ All notable changes in this fork are documented here.
 
 This fork tracks upstream releases and uses the `-ua` suffix for fork-specific releases.
 
-## [1.9.0-ua] - 2026-12-26
+## [1.9.0-ua.1] - 2026-12-26
 
 ### Changed
 
 - Synced the fork with upstream `1.9.0` while retaining the fork's User-Agent overrides, Newznab support, and GHCR publishing workflow.
-- Updated package and runtime version metadata to `1.9.0-ua`.
+- Updated package and runtime version metadata to `1.9.0-ua.1`.
 - Updated the built-in User-Agent defaults to match upstream `1.9.0`.
 
 ### Compatibility

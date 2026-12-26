@@ -1,6 +1,6 @@
 {
   "name": "usenetstreamer",
-  "version": "1.9.0-ua",
+  "version": "1.9.0-ua.1",
   "description": "Usenet-powered web streaming bridge for Stremio",
   "main": "index.js",
   "scripts": {

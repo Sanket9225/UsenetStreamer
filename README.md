@@ -6,7 +6,7 @@
 
 This fork tracks upstream UsenetStreamer and adds configurable global and per-indexer
 User-Agent overrides, printable-ASCII validation, expanded Direct Newznab matching,
-and GitHub Container Registry publishing. Current fork release: `v1.9.0-ua`,
+and GitHub Container Registry publishing. Current fork release: `v1.9.0-ua.1`,
 based on upstream `v1.9.0`.
 
 <p align="center">

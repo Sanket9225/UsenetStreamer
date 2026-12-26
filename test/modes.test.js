@@ -8,7 +8,13 @@ const CINEMETA = JSON.stringify({ [MOVIE]: { imdb_id: MOVIE, name: 'Mock Movie',
 const [BROKEN, GOOD, SMALL] = ['ALPHA', 'BRAVO', 'CHARLIE'].map((group) => `Mock.Movie.2024.1080p.WEB-DL.x264-${group}`);
 
 async function start(t, settings) {
-  const world = await startWorld(t, { TEST_CINEMETA: CINEMETA, NZB_SORT_ORDER: 'size', ...settings });
+  // These cases assert rank-based winners; fastest mode is timing-dependent.
+  const world = await startWorld(t, {
+    TEST_CINEMETA: CINEMETA,
+    NZB_SORT_ORDER: 'size',
+    NZB_SMART_PLAY_MODE: 'top-ranked',
+    ...settings,
+  });
   world.indexer.releases = [
     { title: BROKEN, size: 9e9, files: [{ name: `${BROKEN}.mkv`, missing: [1, 2, 3] }] },
     { title: GOOD, size: 8e9 },
