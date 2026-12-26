@@ -10,12 +10,9 @@ const { promisify } = require('util');
 const { pipeline } = require('stream');
 const cache = require('../cache');
 const diskNzbCache = require('../cache/diskNzbCache');
-const { normalizeReleaseTitle, normalizeNzbdavPath, isVideoFileName, fileMatchesEpisode, inferMimeType } = require('../utils/parsers');
+const { normalizeReleaseTitle, normalizeNzbdavPath, isVideoFileName, pickEpisodeFile, inferMimeType } = require('../utils/parsers');
 const { sleep, safeStat } = require('../utils/helpers');
-const { getDefaultDownloadUserAgent } = require('../utils/userAgent');
-const { getDownloadUserAgentForIndexer, getProxyForIndexer } = require('./newznab');
-const { getManagerProxy } = require('./indexer');
-const { proxiedGet } = require('../utils/proxyAgent');
+const { resolveDownloadRoute, fetchNzb } = require('./downloadRoute');
 
 const pipelineAsync = promisify(pipeline);
 
@@ -166,7 +163,7 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
   ensureNzbdavConfigured();
 
   if (!category) {
-    throw new Error('Missing NZBDav category');
+    throw new Error('Missing Infinidysk category');
   }
   if (!downloadUrl && !cachedEntry) {
     throw new Error('Missing NZB source');
@@ -231,27 +228,18 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
 
   // Resolve the proxy for this grab ONCE, before any download attempt, so a
   // misconfigured proxy fails the whole grab (fail-closed) instead of leaking
-  // via the addurl fallback below. A matched Direct Newznab indexer uses its
-  // own proxy (the null-vs-'' distinction from getProxyForIndexer matters: a
-  // matched-but-unproxied indexer stays direct); a non-match is manager-origin
-  // and falls back to the single manager proxy. Local/LAN targets are bypassed.
-  const rowProxy = getProxyForIndexer(indexerId);
-  const resolvedProxy = rowProxy === null ? getManagerProxy() : rowProxy;
+  // via the addurl fallback below. Local/LAN targets are bypassed.
+  const route = resolveDownloadRoute({ indexerId, downloadUrl });
 
   // Download the NZB ourselves (with SABnzbd UA to satisfy strict indexers like SceneNZB),
   // then upload via addfile. This avoids NZBDav fetching the URL with its own UA.
   console.log(`[NZBDAV] Downloading NZB for addfile upload (${jobLabelDisplay})`);
   try {
-    // Defensive: fall back to the global default if the per-indexer resolver
-    // ever returns an empty string (it shouldn't today, but this guards
-    // against future refactors).
-    const downloadUa = (indexerId ? getDownloadUserAgentForIndexer(indexerId) : null)
-      || getDefaultDownloadUserAgent();
     const dlConfig = {
       responseType: 'arraybuffer',
       timeout: 30000,
       headers: {
-        'User-Agent': downloadUa,
+        'User-Agent': route.userAgent,
         // Look like SABnzbd fetching the NZB, not axios: generic Accept and a
         // plain gzip/deflate encoding (drops axios's "compress, br" tell).
         Accept: '*/*',
@@ -260,13 +248,7 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
       validateStatus: (status) => status < 500,
       proxy: false,
     };
-    // With a proxy configured, follow redirects MANUALLY and re-evaluate the
-    // proxy per hop: managers (esp. Prowlarr for Usenet) 301-redirect the
-    // localhost grab to the real public indexer, and axios's auto-follow would
-    // reuse the localhost (bypassed) decision and leak that hop direct.
-    const dlResponse = resolvedProxy
-      ? await proxiedGet(downloadUrl, resolvedProxy, dlConfig)
-      : await axios.get(downloadUrl, dlConfig);
+    const dlResponse = await fetchNzb(downloadUrl, route, dlConfig);
 
     if (dlResponse.status >= 400) {
       throw new Error(`NZB download returned HTTP ${dlResponse.status}`);
@@ -322,8 +304,8 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
   // network stack and CANNOT honor our proxy (and would follow any manager
   // redirect to the real indexer directly) — so when a proxy is configured for
   // this indexer, refuse addurl (fail-closed) rather than leak.
-  if (resolvedProxy) {
-    throw new Error('[NZBDAV] Proxy configured for this indexer; refusing addurl fallback (NZBDav would fetch the indexer directly, bypassing the proxy)');
+  if (route.proxy) {
+    throw new Error('[NZBDAV] Proxy configured for this indexer; refusing addurl fallback (Infinidysk would fetch the indexer directly, bypassing the proxy)');
   }
 
   console.log(`[NZBDAV] Queueing NZB via addurl for category=${category} (${jobLabelDisplay})`);
@@ -362,14 +344,19 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
   return { nzoId };
 }
 
-async function waitForNzbdavHistorySlot(nzoId, category) {
+/**
+ * Waits until a job is finished and returns its history entry.
+ * @param {boolean} [options.isFinished] - The job was in the history before, so
+ *   it is there now, maybe far down the list, or it has been removed.
+ */
+async function waitForNzbdavHistorySlot(nzoId, category, { isFinished = false } = {}) {
   ensureNzbdavConfigured();
   const deadline = Date.now() + NZBDAV_POLL_TIMEOUT_MS;
 
   while (Date.now() < deadline) {
     const params = buildNzbdavApiParams('history', {
       start: '0',
-      limit: '50',
+      limit: isFinished ? '1000' : '50',
       category
     });
 
@@ -404,7 +391,7 @@ async function waitForNzbdavHistorySlot(nzoId, category) {
         return slot;
       }
       if (status === 'failed') {
-        const failMessage = slot.fail_message || slot.failMessage || slot.FailMessage || 'Unknown NZBDav error';
+        const failMessage = slot.fail_message || slot.failMessage || slot.FailMessage || 'Unknown Infinidysk error';
         const failureError = new Error(`[NZBDAV] NZB failed: ${failMessage}`);
         failureError.isNzbdavFailure = true;
         failureError.failureMessage = failMessage;
@@ -413,6 +400,7 @@ async function waitForNzbdavHistorySlot(nzoId, category) {
         throw failureError;
       }
     }
+    if (isFinished) throw new Error(`[NZBDAV] NZB ${nzoId} is no longer in the history`);
 
     await sleep(NZBDAV_POLL_INTERVAL_MS);
   }
@@ -557,8 +545,7 @@ async function findBestVideoFile({ category, jobName, requestedEpisode }) {
   const rootPath = normalizeNzbdavPath(`/content/${category}/${jobName}`);
   const queue = [{ path: rootPath, depth: 0 }];
   const visited = new Set();
-  let bestMatch = null;
-  let bestEpisodeMatch = null;
+  const videos = [];
 
   while (queue.length > 0) {
     const { path: currentPath, depth } = queue.shift();
@@ -593,28 +580,23 @@ async function findBestVideoFile({ category, jobName, requestedEpisode }) {
         continue;
       }
 
-      const matchesEpisode = fileMatchesEpisode(entryName, requestedEpisode);
-      const candidate = {
+      videos.push({
         name: entryName,
         size: entrySize,
-        matchesEpisode,
         absolutePath: nextPath,
         viewPath: nextPath.replace(/^\/+/, '')
-      };
-
-      if (matchesEpisode) {
-        if (!bestEpisodeMatch || candidate.size > bestEpisodeMatch.size) {
-          bestEpisodeMatch = candidate;
-        }
-      }
-
-      if (!bestMatch || candidate.size > bestMatch.size) {
-        bestMatch = candidate;
-      }
+      });
     }
   }
 
-  return bestEpisodeMatch || bestMatch;
+  const best = pickEpisodeFile(videos, requestedEpisode);
+  if (!best && videos.length > 0) {
+    const error = new Error(`[NZBDAV] None of the ${videos.length} videos in ${jobName} is the requested episode`);
+    error.isNzbdavFailure = true;
+    error.failureMessage = 'The requested episode is not in this release';
+    throw error;
+  }
+  return best;
 }
 
 async function buildNzbdavStream({ downloadUrl, category, title, requestedEpisode, existingSlot = null, inlineCachedEntry = null, indexerId = null }) {
@@ -623,7 +605,8 @@ async function buildNzbdavStream({ downloadUrl, category, title, requestedEpisod
   if (existingSlot?.nzoId) {
     attempts.push('reuse');
   }
-  attempts.push('queue');
+  // Items of the catalog have no NZB address to add them from.
+  if (!String(downloadUrl).startsWith('history:')) attempts.push('queue');
 
   for (const mode of attempts) {
     try {
@@ -634,7 +617,7 @@ async function buildNzbdavStream({ downloadUrl, category, title, requestedEpisod
 
       if (mode === 'reuse') {
         const reuseCategory = existingSlot?.category || category;
-        slot = await waitForNzbdavHistorySlot(existingSlot.nzoId, reuseCategory);
+        slot = await waitForNzbdavHistorySlot(existingSlot.nzoId, reuseCategory, { isFinished: !existingSlot.mayBeQueued });
         nzoId = existingSlot.nzoId;
         slotCategory = slot?.category || slot?.Category || reuseCategory;
         slotJobName = slot?.job_name || slot?.JobName || slot?.name || slot?.Name || existingSlot?.jobName || title;
@@ -836,7 +819,7 @@ async function streamFailureVideo(req, res, failureError) {
   }
 
   const emulateHead = (req.method || 'GET').toUpperCase() === 'HEAD';
-  const failureMessage = failureError?.failureMessage || failureError?.message || 'NZBDav download failed';
+  const failureMessage = failureError?.failureMessage || failureError?.message || 'Infinidysk download failed';
 
   if (!res.headersSent) {
     res.setHeader('X-NZBDav-Failure', sanitizeHeaderValue(failureMessage));
@@ -866,6 +849,20 @@ async function streamVideoTypeFailure(req, res, failureError) {
 
   console.warn(`[NO VIDEO STREAM] Serving failure video (no playable files): ${failureMessage}`);
   return streamFileResponse(req, res, VIDEO_TYPE_FAILURE_PATH, emulateHead, 'NO VIDEO STREAM', stats);
+}
+
+function buildUpstreamError(status, filePath) {
+  const isLoginProblem = status === 401 || status === 403;
+  const error = new Error(isLoginProblem
+    ? `Infinidysk refused access to its files (HTTP ${status}), check the WebDAV user and password`
+    : `Infinidysk cannot serve ${filePath} (HTTP ${status})`);
+  error.upstreamStatus = status;
+  // The file is gone: the caller may play another one.
+  if (status === 404) {
+    error.isNzbdavFailure = true;
+    error.failureMessage = 'File not found in Infinidysk';
+  }
+  return error;
 }
 
 async function proxyNzbdavStream(req, res, viewPath, fileNameHint = '') {
@@ -960,7 +957,7 @@ async function proxyNzbdavStream(req, res, viewPath, fileNameHint = '') {
         return map;
       }, {});
       const headContentLength = headHeadersLower['content-length'];
-      if (headContentLength) {
+      if (headContentLength && headResponse.status === 200) {
         totalFileSize = Number(headContentLength);
         setCachedFileSize(targetUrl, totalFileSize);
         console.log(`[NZBDAV] HEAD reported total size ${totalFileSize} bytes for ${normalizedPath}`);
@@ -1006,9 +1003,26 @@ async function proxyNzbdavStream(req, res, viewPath, fileNameHint = '') {
 
   console.log(`[NZBDAV] Proxying ${proxiedMethod} ${targetUrl}`);
 
-  const nzbdavResponse = await axios.request(requestConfig);
+  // Players drop requests all the time: stop asking Infinidysk as soon as they do.
+  if (res.destroyed) return;
+  const upstream = new AbortController();
+  const abortUpstream = () => upstream.abort();
+  res.once('close', abortUpstream);
+  let nzbdavResponse;
+  try {
+    nzbdavResponse = await axios.request({ ...requestConfig, signal: upstream.signal });
+  } catch (error) {
+    if (upstream.signal.aborted) return;
+    throw error;
+  } finally {
+    res.removeListener('close', abortUpstream);
+  }
 
   let responseStatus = nzbdavResponse.status;
+  if (responseStatus >= 300 && responseStatus !== 416) {
+    nzbdavResponse.data?.destroy?.();
+    throw buildUpstreamError(responseStatus, normalizedPath);
+  }
   const responseHeadersLower = Object.keys(nzbdavResponse.headers || {}).reduce((map, key) => {
     map[key.toLowerCase()] = nzbdavResponse.headers[key];
     return map;
@@ -1078,7 +1092,7 @@ async function proxyNzbdavStream(req, res, viewPath, fileNameHint = '') {
         setCachedFileSize(targetUrl, totalSize);
       }
     }
-  } else if ((!contentLengthHeader || Number(contentLengthHeader) === 0) && Number.isFinite(totalFileSize)) {
+  } else if (responseStatus !== 416 && (!contentLengthHeader || Number(contentLengthHeader) === 0) && Number.isFinite(totalFileSize)) {
     res.setHeader('Content-Length', String(totalFileSize));
   }
 
@@ -1087,7 +1101,7 @@ async function proxyNzbdavStream(req, res, viewPath, fileNameHint = '') {
 
   // Cache file size from upstream HEAD Content-Length
   if (isHead) {
-    const headCL = responseHeadersLower['content-length'];
+    const headCL = responseStatus === 200 ? responseHeadersLower['content-length'] : null;
     if (headCL) setCachedFileSize(targetUrl, Number(headCL));
     res.end();
     return;

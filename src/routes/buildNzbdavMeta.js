@@ -5,7 +5,7 @@ function fallbackMeta(entry, type, addonBaseUrl) {
   return {
     id: `nzbdav:${entry.nzoId}`,
     type,
-    name: entry?.jobName || 'NZBDav Completed',
+    name: entry?.jobName || 'Completed NZB',
     poster: `${(addonBaseUrl || '').replace(/\/$/, '')}/assets/icon.png`,
   };
 }

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'usenetstreamer-admin-v5';
+const CACHE_NAME = 'usenetstreamer-admin-v6';
 const ASSETS = [
   './',
   './index.html',

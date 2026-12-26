@@ -49,7 +49,7 @@ const LEGACY_KEY_TO_ENGINE = {
 
 // Keys where ascending = better in legacy semantics (used when the user has
 // no explicit `:direction` suffix on the key).
-const LEGACY_ASC_KEYS = new Set(['files']);
+const LEGACY_ASC_KEYS = new Set(['files', 'date']); // fewer files, newer releases
 
 function inferDirection(legacyKey, explicitDirection) {
   if (explicitDirection === 'asc' || explicitDirection === 'desc') return explicitDirection;

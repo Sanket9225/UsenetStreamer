@@ -1,9 +1,9 @@
 // Mimic current real clients so indexers accept the requests. Keep these in
 // step with the latest Prowlarr (search) / SABnzbd (download) releases.
-// - Prowlarr (Servarr) sends "{App}/{fullVersion} ({osName} {osVersion})".
-// - SABnzbd sends "SABnzbd/{version}" (no OS suffix).
-const DEFAULT_SEARCH_UA = 'Prowlarr/2.6.5.5623 (ubuntu 24.04)';
-const DEFAULT_DOWNLOAD_UA = 'SABnzbd/5.1.3';
+//   - Prowlarr (Servarr) sends "{App}/{fullVersion} ({osName} {osVersion})".
+//   - SABnzbd sends "SABnzbd/{version}" (no OS suffix).
+const DEFAULT_SEARCH_UA = 'Prowlarr/3.2.1.5871 (ubuntu 24.04)';
+const DEFAULT_DOWNLOAD_UA = 'SABnzbd/5.2.0';
 
 /**
  * Sanitize a raw User-Agent string coming from an environment variable.

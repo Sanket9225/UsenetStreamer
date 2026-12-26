@@ -1,5 +1,9 @@
 require('dotenv').config();
 
+// Before anything can log: masks API keys, passwords and tokens in all output.
+const { installLogRedaction } = require('./src/utils/logRedactor');
+installLogRedaction();
+
 // Global safety net: prevent unhandled errors from crashing the server.
 // This catches socket-level errors (e.g. NNTP TLS EACCES) that escape all other handlers.
 process.on('uncaughtException', (err) => {
@@ -60,16 +64,19 @@ const {
 } = require('./src/utils/publishInfo');
 const { parseReleaseMetadata, LANGUAGE_FILTERS, LANGUAGE_SYNONYMS, QUALITY_FEATURE_PATTERNS } = require('./src/services/metadata/releaseParser');
 const cache = require('./src/cache');
-const { ensureSharedSecret, ensureAdminSecret, ensureStreamToken, getEffectiveStreamToken } = require('./src/middleware/auth');
+const { ensureSharedSecret, ensureAdminSecret, ensureStreamToken, getEffectiveStreamToken, getTokenWarning } = require('./src/middleware/auth');
 const newznabService = require('./src/services/newznab');
 const easynewsService = require('./src/services/easynews');
-const { toFiniteNumber, toPositiveInt, toBoolean, parseCommaList, parsePathList, normalizeSortMode, resolvePreferredLanguages, resolveLanguageLabel, resolveLanguageLabels, toSizeBytesFromGb, toSizeBytesFromMb, collectConfigValues, computeManifestUrl, stripTrailingSlashes, decodeBase64Value, deriveSortOrder } = require('./src/utils/config');
-const { normalizeReleaseTitle, parseRequestedEpisode, isVideoFileName, fileMatchesEpisode, normalizeNzbdavPath, inferMimeType, normalizeIndexerToken, nzbMatchesIndexer, cleanSpecialSearchTitle, parseFilterList, normalizeResolutionToken } = require('./src/utils/parsers');
+const { createSmartPlayRecovery } = require('./src/services/smartPlayRecovery');
+const { resolveDownloadRoute, fetchNzb } = require('./src/services/downloadRoute');
+const { toFiniteNumber, toPositiveInt, toSampleCount, toBoolean, parseCommaList, parsePathList, normalizeSortMode, resolvePreferredLanguages, resolveLanguageLabel, resolveLanguageLabels, toSizeBytesFromGb, toSizeBytesFromMb, collectConfigValues, computeManifestUrl, stripTrailingSlashes, decodeBase64Value, deriveSortOrder } = require('./src/utils/config');
+const { normalizeReleaseTitle, parseRequestedEpisode, isVideoFileName, isOtherEpisode, normalizeNzbdavPath, inferMimeType, normalizeIndexerToken, nzbMatchesIndexer, cleanSpecialSearchTitle, parseFilterList, normalizeResolutionToken } = require('./src/utils/parsers');
 const { sanitizeErrorForClient, TRIAGE_FINAL_STATUSES, isTriageFinalStatus, buildStreamCacheKey, restoreTriageDecisions, extractTriageOverrides, sleep, annotateNzbResult, applyMaxSizeFilter, prepareSortedResults, getPreferredLanguageMatch, getPreferredLanguageMatches, triageStatusRank, buildTriageTitleMap, prioritizeTriageCandidates, triageDecisionsMatchStatuses, sanitizeDecisionForCache, serializeFinalNzbResults, restoreFinalNzbResults, safeStat, formatStreamTitle } = require('./src/utils/helpers');
-const { maskSensitiveValues, unsentinelValues, CREDENTIAL_MASK_SENTINEL, SENSITIVE_KEYS, SENSITIVE_KEY_PATTERNS, isSensitiveKey } = require('./src/utils/credentialMask');
+const { maskSensitiveValues, unsentinelValues, isMaskedValue, resolveMaskedValue, CREDENTIAL_MASK_SENTINEL, SENSITIVE_KEYS, SENSITIVE_KEY_PATTERNS, isSensitiveKey } = require('./src/utils/credentialMask');
 const { buildTriageNntpConfig, buildNntpServersArray } = require('./src/services/triage/nntpConfig');
 const { sanitizeStrictSearchPhrase, cleanSearchTitle, matchesStrictSearch, normaliseTitle, levenshteinRatio, titleSimilarityCheck, TITLE_SIMILARITY_THRESHOLD } = require('./src/utils/stringUtils');
 const { buildContentDisposition } = require('./src/utils/contentDisposition');
+const { getDefaultSearchUserAgent, getDefaultDownloadUserAgent } = require('./src/utils/userAgent');
 const { formatResolutionBadge, extractQualityFeatureBadges, summarizeNewznabPlan } = require('./src/utils/formatters');
 const { normalizeUsenetGroup, extractUsenetGroup, extractFileCount, parseAllowedResolutionList, parseResolutionLimitValue, isResultFromPaidIndexer, dedupeResultsByTitle, DEDUPE_MODES } = require('./src/utils/resultUtils');
 
@@ -89,7 +96,7 @@ function resolveDedupeMode(env) {
 }
 const { getStreamParamsKey, encodeStreamParams, decodeStreamParams } = require('./src/utils/streamParams');
 const { isNewznabDebugEnabled, isNewznabEndpointLoggingEnabled, logNewznabDebug } = require('./src/services/newznabDebug');
-const { getPaidDirectIndexerTokens, buildPaidIndexerLimitMap } = require('./src/services/newznabIndexerLimits');
+const { getPaidDirectIndexerTokens, buildPaidIndexerLimitMap, DEFAULT_GRAB_LIMIT } = require('./src/services/newznabIndexerLimits');
 const { buildEasynewsSearchParams } = require('./src/services/easynews/queryBuilder');
 const createManifestHandler = require('./src/routes/manifest');
 const createCatalogHandler = require('./src/routes/catalog');
@@ -100,8 +107,11 @@ const nzbdavService = require('./src/services/nzbdav');
 const specialMetadata = require('./src/services/specialMetadata');
 const tmdbService = require('./src/services/tmdb');
 const tvdbService = require('./src/services/tvdb');
+const airDates = require('./src/services/airDates');
+const searchSources = require('./src/services/searchSources');
 const animeDatabase = require('./src/services/animeDatabase');
 const autoAdvanceQueue = require('./src/services/autoAdvanceQueue');
+const playbackPins = require('./src/services/playbackPins');
 const backgroundTriage = require('./src/services/backgroundTriage');
 const diskNzbCache = require('./src/cache/diskNzbCache');
 const profileManager = require('./src/services/profileManager');
@@ -121,8 +131,9 @@ setInterval(() => {
 }, CACHE_JANITOR_INTERVAL_MS).unref();
 
 const app = express();
+app.disable('x-powered-by');
 let currentPort = Number(process.env.PORT || 7000);
-const ADDON_VERSION = '1.8.4-ua.4';
+const ADDON_VERSION = '1.9.0-ua.1';
 const DEFAULT_ADDON_NAME = 'UsenetStreamer';
 let serverInstance = null;
 const SERVER_HOST = '0.0.0.0';
@@ -205,7 +216,8 @@ h1{color:#f85149;margin-top:0}code{background:#0d1117;padding:2px 6px;border-rad
 <body><div class="box"><h1>Setup Required</h1>
 <p><strong>ADDON_SHARED_SECRET</strong> is not configured. Since v1.7.6 this is mandatory.</p>
 <p>Set it in your Docker environment or <code>.env</code> file:</p>
-<pre><code>ADDON_SHARED_SECRET=your-secret-here</code></pre>
+<pre><code>ADDON_SHARED_SECRET=change-me</code></pre>
+<p>Replace <code>change-me</code> with a long random text of your own.</p>
 <p>Then restart the container. The admin panel and all streaming endpoints will remain locked until this is set.</p></div></body></html>`;
 
 app.use((req, res, next) => {
@@ -256,6 +268,9 @@ adminApiRouter.get('/config', (req, res) => {
   if (!values.TMDB_SEARCH_MODE) {
     values.TMDB_SEARCH_MODE = 'english_only';
   }
+  if (!values.DAILY_SHOWS_ENABLED) {
+    values.DAILY_SHOWS_ENABLED = 'true';
+  }
   // Populate derived sort order so dashboard reflects legacy NZB_SORT_MODE correctly
   if (!(values.NZB_SORT_ORDER || '').trim()) {
     values.NZB_SORT_ORDER = INDEXER_SORT_ORDER.join(',');
@@ -263,9 +278,11 @@ adminApiRouter.get('/config', (req, res) => {
   res.json({
     values: maskSensitiveValues(values),
     manifestUrl: computeManifestUrl(),
+    tokenWarning: getTokenWarning(),
     runtimeEnvPath: runtimeEnv.RUNTIME_ENV_FILE,
     debugNewznabSearch: isNewznabDebugEnabled(),
     newznabPresets: newznabService.getAvailableNewznabPresets(),
+    defaultUserAgents: { search: getDefaultSearchUserAgent(), download: getDefaultDownloadUserAgent() },
     addonVersion: ADDON_VERSION,
   });
 });
@@ -326,7 +343,23 @@ adminApiRouter.post('/config', async (req, res) => {
 
   const updates = {};
   const numberedKeySet = new Set(NEWZNAB_NUMBERED_KEYS);
+  // Indexer rows may have moved: look up what each mask hides before anything
+  // is written, under the numbers those rows have now.
+  for (const key of NEWZNAB_NUMBERED_KEYS) {
+    if (!isMaskedValue(incoming[key])) continue;
+    const saved = resolveMaskedValue(key, incoming[key]);
+    if (saved === undefined) {
+      const row = Number(key.slice(-2));
+      res.status(409).json({ error: `The saved API key or proxy of indexer ${row} was changed somewhere else. Reload this page and try again.` });
+      return;
+    }
+    // Same row as before: leave the stored value untouched.
+    if (saved !== process.env[key]) incoming[key] = saved;
+  }
   NEWZNAB_NUMBERED_KEYS.forEach((key) => {
+    updates[key] = null;
+  });
+  RETIRED_NEWZNAB_NUMBERED_KEYS.forEach((key) => {
     updates[key] = null;
   });
 
@@ -353,7 +386,7 @@ adminApiRouter.post('/config', async (req, res) => {
       if (FROZEN_KEYS.has(key)) return;
       const value = incoming[key];
       // Skip masked sentinel values — keep existing process.env value unchanged
-      if (value === CREDENTIAL_MASK_SENTINEL) {
+      if (isMaskedValue(value)) {
         // For numbered keys pre-initialized to null, undo the deletion
         if (numberedKeySet.has(key)) {
           delete updates[key];
@@ -458,6 +491,8 @@ adminApiRouter.post('/config', async (req, res) => {
     cache.clearTransientCaches('admin-config-save');
     backgroundTriage.closeAllSessions('admin-config-save');
     autoAdvanceQueue.closeAllSessions('admin-config-save');
+    smartPlayRecovery.forgetTargets();
+    playbackPins.settingsChanged();
     const { portChanged } = rebuildRuntimeConfig();
     if (portChanged) {
       await restartHttpServer();
@@ -484,7 +519,8 @@ function findFreeProfileSlot(source = process.env) {
   return null;
 }
 
-adminApiRouter.get('/profiles', (req, res) => {
+adminApiRouter.get('/profiles', async (req, res) => {
+  const managerIndexers = await indexerService.listManagerIndexers().catch(() => []);
   res.json({
     profiles: Array.from(profileManager.getProfiles().values()),
     maxProfiles: profileManager.MAX_PROFILES,
@@ -492,8 +528,22 @@ adminApiRouter.get('/profiles', (req, res) => {
     // suffix -> global env key (= the admin form field name). The UI uses this to map
     // a profile's overrides onto the existing form fields, and back on save.
     overrideMap: profileManager.PROFILE_OVERRIDES,
+    searchSources: searchSources.listSearchSources({
+      ...getActiveSources(),
+      managerName: { prowlarr: 'Prowlarr', nzbhydra: 'NZBHydra' }[INDEXER_MANAGER] || '',
+      managerIndexers,
+    }),
   });
 });
+
+// Results that were found, filtered and sorted with a profile's old settings.
+function forgetProfileResults(slug) {
+  cache.clearStreamCacheForProfile(slug);
+  backgroundTriage.closeProfileSessions(slug);
+  autoAdvanceQueue.closeProfileSessions(slug);
+  smartPlayRecovery.forgetTargets(slug);
+  playbackPins.settingsChanged(slug);
+}
 
 adminApiRouter.post('/profiles', (req, res) => {
   const body = req.body || {};
@@ -538,6 +588,8 @@ adminApiRouter.post('/profiles', (req, res) => {
   try {
     runtimeEnv.updateRuntimeEnv(updates);
     runtimeEnv.applyRuntimeEnv();
+    forgetProfileResults(newSlug);
+    if (editing && editingSlug !== newSlug) forgetProfileResults(editingSlug);
     res.json({ success: true, profile: profileManager.getProfiles().get(newSlug) || null });
   } catch (error) {
     console.error('[ADMIN] Failed to save profile', error);
@@ -560,6 +612,7 @@ adminApiRouter.delete('/profiles/:slug', (req, res) => {
   try {
     runtimeEnv.updateRuntimeEnv(updates);
     runtimeEnv.applyRuntimeEnv();
+    forgetProfileResults(slug);
     res.json({ success: true });
   } catch (error) {
     console.error('[ADMIN] Failed to delete profile', error);
@@ -681,12 +734,8 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use((req, res, next) => {
-  if (req.path.startsWith('/assets/')) return next();
-  if (req.path.startsWith('/admin') && !req.path.startsWith('/admin/api')) return next();
-  if (/^\/[^/]+\/admin/.test(req.path) && !/^\/[^/]+\/admin\/api/.test(req.path)) return next();
-  return ensureStreamToken(req, res, next);
-});
+// Every route below needs the stream token. Public routes go above this line.
+app.use(ensureStreamToken);
 
 // Additional authentication middleware is registered after admin routes are defined
 
@@ -753,7 +802,7 @@ function buildManagerIndexerLimitMap() {
     if (!token) return;
     const rawLimit = limits[idx];
     const parsed = rawLimit !== undefined ? Number(String(rawLimit).trim()) : NaN;
-    const limit = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 6;
+    const limit = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_GRAB_LIMIT;
     const existing = limitMap.get(token);
     if (!existing || limit < existing) {
       limitMap.set(token, limit);
@@ -889,8 +938,8 @@ let TRIAGE_NNTP_CONFIG = buildTriageNntpConfig();
 let TRIAGE_MAX_DECODED_BYTES = toPositiveInt(process.env.NZB_TRIAGE_MAX_DECODED_BYTES, 32 * 1024);
 let TRIAGE_NNTP_MAX_CONNECTIONS = toPositiveInt(process.env.NZB_TRIAGE_MAX_CONNECTIONS, 12);
 let TRIAGE_MAX_PARALLEL_NZBS = toPositiveInt(process.env.NZB_TRIAGE_MAX_PARALLEL_NZBS, 16);
-let TRIAGE_STAT_SAMPLE_COUNT = 0;
-let TRIAGE_ARCHIVE_SAMPLE_COUNT = 1;
+let TRIAGE_STAT_SAMPLE_COUNT = toSampleCount(process.env.NZB_TRIAGE_STAT_SAMPLE_COUNT, 0);
+let TRIAGE_ARCHIVE_SAMPLE_COUNT = toSampleCount(process.env.NZB_TRIAGE_ARCHIVE_SAMPLE_COUNT, 1);
 let TRIAGE_REUSE_POOL = toBoolean(process.env.NZB_TRIAGE_REUSE_POOL, true);
 let TRIAGE_NNTP_KEEP_ALIVE_MS = toPositiveInt(process.env.NZB_TRIAGE_NNTP_KEEP_ALIVE_MS, 0);
 let TRIAGE_PREFETCH_FIRST_VERIFIED = toBoolean(process.env.NZB_TRIAGE_PREFETCH_FIRST_VERIFIED, true);
@@ -986,6 +1035,7 @@ function buildSharedPoolOptions() {
 
 const MAX_NEWZNAB_INDEXERS = newznabService.MAX_NEWZNAB_INDEXERS;
 const NEWZNAB_NUMBERED_KEYS = newznabService.NEWZNAB_NUMBERED_KEYS;
+const RETIRED_NEWZNAB_NUMBERED_KEYS = newznabService.RETIRED_NEWZNAB_NUMBERED_KEYS;
 
 // True if any saved profile selects a protection mode that enables triage
 // (health-check / smart-play variants). A profile with no STREAM_PROTECTION
@@ -1161,6 +1211,8 @@ function rebuildRuntimeConfig({ log = true } = {}) {
   TRIAGE_MAX_DECODED_BYTES = toPositiveInt(process.env.NZB_TRIAGE_MAX_DECODED_BYTES, 32 * 1024);
   TRIAGE_NNTP_MAX_CONNECTIONS = toPositiveInt(process.env.NZB_TRIAGE_MAX_CONNECTIONS, 12);
   TRIAGE_MAX_PARALLEL_NZBS = toPositiveInt(process.env.NZB_TRIAGE_MAX_PARALLEL_NZBS, 16);
+  TRIAGE_STAT_SAMPLE_COUNT = toSampleCount(process.env.NZB_TRIAGE_STAT_SAMPLE_COUNT, 0);
+  TRIAGE_ARCHIVE_SAMPLE_COUNT = toSampleCount(process.env.NZB_TRIAGE_ARCHIVE_SAMPLE_COUNT, 1);
   TRIAGE_REUSE_POOL = toBoolean(process.env.NZB_TRIAGE_REUSE_POOL, true);
   TRIAGE_NNTP_KEEP_ALIVE_MS = toPositiveInt(process.env.NZB_TRIAGE_NNTP_KEEP_ALIVE_MS, 0);
   TRIAGE_BASE_OPTIONS = {
@@ -1293,6 +1345,8 @@ const ADMIN_CONFIG_KEYS = [
   'TVDB_API_KEY',
   'USER_AGENT_SEARCH',
   'USER_AGENT_DOWNLOAD',
+  'DAILY_SHOWS_ENABLED',
+  'DAILY_SHOWS_IDS',
 ];
 
 ADMIN_CONFIG_KEYS.push('NEWZNAB_ENABLED', 'NEWZNAB_FILTER_NZB_ONLY', ...NEWZNAB_NUMBERED_KEYS);
@@ -1320,7 +1374,7 @@ ADMIN_CONFIG_KEYS.push(
   'NZB_AIO_SORT_CONFIG',
 );
 
-function executeManagerPlanWithBackoff(plan, skipManager = false) {
+function executeManagerPlanWithBackoff(plan, skipManager = false, indexerIds = null) {
   if (skipManager || INDEXER_MANAGER === 'none') {
     return Promise.resolve({ results: [] });
   }
@@ -1332,8 +1386,7 @@ function executeManagerPlanWithBackoff(plan, skipManager = false) {
     console.warn(`${INDEXER_LOG_PREFIX} Skipping manager search during backoff (${remaining}s remaining)`);
     return Promise.resolve({ results: [], errors: [`manager backoff (${remaining}s remaining)`] });
   }
-  return indexerService.executeIndexerPlan(plan)
-    .then((data) => ({ results: Array.isArray(data) ? data : [] }))
+  return indexerService.executeIndexerPlan(plan, indexerIds)
     .catch((error) => {
       if (INDEXER_MANAGER_BACKOFF_ENABLED) {
         indexerManagerUnavailableUntil = Date.now() + (INDEXER_MANAGER_BACKOFF_SECONDS * 1000);
@@ -1343,14 +1396,22 @@ function executeManagerPlanWithBackoff(plan, skipManager = false) {
     });
 }
 
-function executeNewznabPlan(plan) {
+function getActiveSources() {
+  return {
+    indexers: NEWZNAB_ENABLED ? ACTIVE_NEWZNAB_CONFIGS : [],
+    manager: INDEXER_MANAGER !== 'none',
+    easynews: easynewsService.isEasynewsEnabled(),
+  };
+}
+
+function executeNewznabPlan(plan, configs = ACTIVE_NEWZNAB_CONFIGS) {
   const debugEnabled = isNewznabDebugEnabled();
   const endpointLogEnabled = isNewznabEndpointLoggingEnabled();
   const planSummary = summarizeNewznabPlan(plan);
-  if (!NEWZNAB_ENABLED || ACTIVE_NEWZNAB_CONFIGS.length === 0) {
+  if (!NEWZNAB_ENABLED || configs.length === 0) {
     logNewznabDebug('Skipping search plan because direct Newznab is disabled or no configs are available', {
       enabled: NEWZNAB_ENABLED,
-      activeConfigs: ACTIVE_NEWZNAB_CONFIGS.length,
+      activeConfigs: configs.length,
       plan: planSummary,
     });
     return Promise.resolve({ results: [], errors: [], endpoints: [] });
@@ -1359,7 +1420,7 @@ function executeNewznabPlan(plan) {
   if (debugEnabled) {
     logNewznabDebug('Dispatching search plan', {
       plan: planSummary,
-      indexers: ACTIVE_NEWZNAB_CONFIGS.map((config) => ({
+      indexers: configs.map((config) => ({
         id: config.id,
         name: config.displayName || config.endpoint,
         endpoint: config.endpoint,
@@ -1368,7 +1429,7 @@ function executeNewznabPlan(plan) {
     });
   }
 
-  return newznabService.searchNewznabIndexers(plan, ACTIVE_NEWZNAB_CONFIGS, {
+  return newznabService.searchNewznabIndexers(plan, configs, {
     filterNzbOnly: NEWZNAB_FILTER_NZB_ONLY,
     debug: debugEnabled,
     logEndpoints: endpointLogEnabled,
@@ -1399,6 +1460,8 @@ const NZBDAV_CATEGORY_DEFAULT = process.env.NZBDAV_CATEGORY_DEFAULT || 'Movies';
 const NZBDAV_CATEGORY_OVERRIDE = (process.env.NZBDAV_CATEGORY || '').trim();
 const NZBDAV_POLL_INTERVAL_MS = 2000;
 const NZBDAV_POLL_TIMEOUT_MS = 80000;
+// Catalog items are looked up by their ID, wherever new jobs have pushed them.
+const HISTORY_LOOKUP_LIMIT = 1000;
 const NZBDAV_HISTORY_FETCH_LIMIT = (() => {
   const raw = Number(process.env.NZBDAV_HISTORY_FETCH_LIMIT);
   return Number.isFinite(raw) && raw > 0 ? Math.min(raw, 500) : 400;
@@ -1544,7 +1607,11 @@ const handleEasynewsNzbDownload = createEasynewsHandler(getRouteConfig);
   app.get(route, manifestHandler);
 });
 
-['/catalog/:type/:id.json', '/:token/catalog/:type/:id.json'].forEach((route) => {
+// Stremio puts what it wants to skip into the path: /catalog/movie/<id>/skip=20.json
+[
+  '/catalog/:type/:id.json', '/:token/catalog/:type/:id.json',
+  '/catalog/:type/:id/:extra.json', '/:token/catalog/:type/:id/:extra.json',
+].forEach((route) => {
   app.get(route, catalogHandler);
 });
 
@@ -1591,7 +1658,10 @@ async function streamHandler(req, res) {
   // links — manager links are usually local/HTTP and unplayable). On HTTPS, native serves
   // via the /nzb/fetch proxy so the manager is fine. nzbdav profiles + the default are
   // unaffected (false — the instance INDEXER_MANAGER already reflects native-instance HTTP).
-  const effSkipManager = effStreamingMode === 'native' && !/^https:/i.test(ADDON_BASE_URL) && INDEXER_MANAGER !== 'none';
+  // A profile can limit the search to some of the indexers.
+  const effSources = searchSources.selectSearchSources(profileEff?.config.NZB_SEARCH_SOURCES, getActiveSources());
+  const effSkipManager = !effSources.manager
+    || (effStreamingMode === 'native' && !/^https:/i.test(ADDON_BASE_URL) && INDEXER_MANAGER !== 'none');
   console.log(`[REQUEST] Received request for ${type} ID: ${id}`, { ts: new Date(requestStartTs).toISOString() });
   let triagePrewarmPromise = null;
 
@@ -1750,15 +1820,15 @@ async function streamHandler(req, res) {
 
     if (isNzbdavRequest) {
       if (effStreamingMode === 'native') {
-        res.status(400).json({ error: 'NZBDav catalog is only available in NZBDav mode.' });
+        res.status(400).json({ error: 'This catalog is only available in Infinidysk mode.' });
         return;
       }
 
       const categoryForType = nzbdavService.getNzbdavCategory(type);
-      const historyMap = await nzbdavService.fetchCompletedNzbdavHistory([categoryForType], Math.max(50, NZBDAV_HISTORY_CATALOG_LIMIT || 50));
+      const historyMap = await nzbdavService.fetchCompletedNzbdavHistory([categoryForType], HISTORY_LOOKUP_LIMIT);
       const match = Array.from(historyMap.values()).find((entry) => String(entry.nzoId) === String(incomingNzbdavId));
       if (!match) {
-        res.status(404).json({ error: 'NZBDav history entry not found.' });
+        res.status(404).json({ error: 'Infinidysk history entry not found.' });
         return;
       }
 
@@ -1786,8 +1856,8 @@ async function streamHandler(req, res) {
       const streamUrl = `${addonBaseUrl}${tokenSegment}${profileSegment}/nzb/stream/${encodeStreamParams(baseParams)}/${encodedFilename}`;
 
       const stream = {
-        title: match.jobName || 'NZBDav Completed',
-        name: match.jobName || 'NZBDav Completed',
+        title: match.jobName || 'Completed NZB',
+        name: match.jobName || 'Completed NZB',
         url: streamUrl,
         behaviorHints: {
           notWebReady: true,
@@ -1990,6 +2060,7 @@ async function streamHandler(req, res) {
       tmdbMetadataPromise = tmdbService.getMetadataAndTitles({
         imdbId: incomingImdbId,
         type,
+        requestedEpisode,
       }).then((result) => {
         if (result) {
           console.log('[TMDB] Retrieved metadata', {
@@ -2007,18 +2078,21 @@ async function streamHandler(req, res) {
       });
     }
 
+    const canSearchAirDate = airDates.isEnabled() && type === 'series' && Boolean(requestedEpisode)
+      && !isAnimeRequest && !isSpecialRequest;
+
     const needsCinemeta = !skipMetadataFetch && !shouldUseTmdb && (
       needsStrictSeriesTvdb
       || needsRelaxedMetadata
+      || canSearchAirDate
       || easynewsService.requiresCinemetaMetadata(isSpecialRequest)
     );
 
-    let cinemetaPromise = null;
-    if (needsCinemeta) {
-      const cinemetaPath = type === 'series' ? `series/${baseIdentifier}.json` : `${type}/${baseIdentifier}.json`;
-      const cinemetaUrl = `${CINEMETA_URL}/${cinemetaPath}`;
+    const fetchCinemeta = () => {
+      const cinemetaId = isAnimeRequest ? baseIdentifier : (incomingImdbId || baseIdentifier);
+      const cinemetaUrl = `${CINEMETA_URL}/${type}/${cinemetaId}.json`;
       console.log(`[CINEMETA] Starting Cinemeta fetch in background from ${cinemetaUrl}`);
-      cinemetaPromise = axios.get(cinemetaUrl, { timeout: 10000 })
+      return axios.get(cinemetaUrl, { timeout: 10000 })
         .then((response) => {
           const meta = response.data?.meta || null;
           if (meta) {
@@ -2040,10 +2114,11 @@ async function streamHandler(req, res) {
           return meta;
         })
         .catch((error) => {
-          console.warn(`[CINEMETA] Failed to fetch metadata for ${baseIdentifier}: ${error.message}`);
+          console.warn(`[CINEMETA] Failed to fetch metadata for ${cinemetaId}: ${error.message}`);
           return null;
         });
-    }
+    };
+    let cinemetaPromise = needsCinemeta ? fetchCinemeta() : null;
 
     const collectValues = (...extractors) => {
       const collected = [];
@@ -2191,7 +2266,7 @@ async function streamHandler(req, res) {
     if (!usingCachedSearchResults) {
       const searchPlans = [];
       const seenPlans = new Set();
-      const addPlan = (planType, { tokens = [], rawQuery = null, skipHydra = false } = {}) => {
+      const addPlan = (planType, { tokens = [], rawQuery = null, skipHydra = false, byAirDate = false } = {}) => {
         // Word-boundary normalization for the text query (q=): slash/backslash in
         // a title (e.g. "A/B") aren't word boundaries to indexers, so the
         // literal query misses dotted release names. Treat them as spaces — the
@@ -2202,12 +2277,13 @@ async function streamHandler(req, res) {
           rawQuery = String(rawQuery).replace(/[/\\]+/g, ' ').replace(/\s+/g, ' ').trim() || null;
         }
         const tokenList = [...tokens];
-        if (planType === 'tvsearch') {
+        if (planType === 'tvsearch' && !byAirDate) {
           if (seasonToken) tokenList.push(seasonToken);
           if (episodeToken) tokenList.push(episodeToken);
         }
         const normalizedTokens = tokenList.filter(Boolean);
-        const query = rawQuery ? rawQuery : normalizedTokens.join(' ');
+        // Prowlarr takes IDs and text in one line, so an ID plan with text needs both.
+        const query = [...normalizedTokens, rawQuery].filter(Boolean).join(' ');
         if (!query) {
           return false;
         }
@@ -2217,7 +2293,9 @@ async function streamHandler(req, res) {
         }
         seenPlans.add(planKey);
         const planRecord = { type: planType, query, rawQuery: rawQuery ? rawQuery : null, tokens: normalizedTokens, skipHydra: Boolean(skipHydra) };
-        if (strictTextMode && planType === 'search' && rawQuery && !isSpecialRequest) {
+        if (byAirDate) {
+          planRecord.byAirDate = true;
+        } else if (strictTextMode && planType === 'search' && rawQuery && !isSpecialRequest) {
           const strictPhrase = sanitizeStrictSearchPhrase(rawQuery);
           if (strictPhrase) {
             planRecord.strictMatch = true;
@@ -2256,8 +2334,8 @@ async function streamHandler(req, res) {
           console.log(`${INDEXER_LOG_PREFIX} Dispatching early ID plan`, plan);
           const planStartTs = Date.now();
           return Promise.allSettled([
-            executeManagerPlanWithBackoff(plan, effSkipManager),
-            executeNewznabPlan(plan),
+            executeManagerPlanWithBackoff(plan, effSkipManager, effSources.managerIndexers),
+            executeNewznabPlan(plan, effSources.indexers),
           ]).then((settled) => ({ plan, settled, startTs: planStartTs, endTs: Date.now() }));
         }));
       }
@@ -2294,6 +2372,20 @@ async function streamHandler(req, res) {
         }
       }
 
+      const describeShow = () => ({
+        title: movieTitle,
+        imdbId: metaIds.imdb,
+        requestedEpisode,
+        tmdb: tmdbMetadata,
+        cinemeta: cinemetaMeta,
+        usesTmdbNumbering: /^tmdb:/i.test(id),
+      });
+      // Daily shows need the air date from Cinemeta, whose numbering players use.
+      if (canSearchAirDate && !cinemetaPromise && incomingImdbId
+        && (!tmdbMetadata || airDates.isDailyShow(describeShow()))) {
+        cinemetaPromise = fetchCinemeta();
+      }
+
       // Wait for Cinemeta if applicable
       let cinemetaTitleCandidate = null;
       const cinemetaWaitStartTs = Date.now();
@@ -2324,11 +2416,13 @@ async function streamHandler(req, res) {
           if (added) {
             console.log(`${INDEXER_LOG_PREFIX} Added Cinemeta TVDB ID plan`, { tvdb: metaIds.tvdb });
             const planStartTs = Date.now();
+            // More plans are added while this one runs.
+            const plan = searchPlans[searchPlans.length - 1];
             idSearchPromises.push(Promise.allSettled([
-              executeManagerPlanWithBackoff(searchPlans[searchPlans.length - 1], effSkipManager),
-              executeNewznabPlan(searchPlans[searchPlans.length - 1]),
+              executeManagerPlanWithBackoff(plan, effSkipManager, effSources.managerIndexers),
+              executeNewznabPlan(plan, effSources.indexers),
             ]).then((settled) => ({
-              plan: searchPlans[searchPlans.length - 1],
+              plan,
               settled,
               startTs: planStartTs,
               endTs: Date.now(),
@@ -2545,13 +2639,25 @@ async function streamHandler(req, res) {
         console.log(`${INDEXER_LOG_PREFIX} ${reason}; skipping text-based search`);
       }
 
+      const addAirDatePlans = () => {
+        const search = airDates.buildAirDateSearch(describeShow());
+        if (!search) return null;
+        console.log(`${INDEXER_LOG_PREFIX} Searching by air date`, { airDate: search.airDate, queries: search.queries });
+        const tvdbId = metaIds.tvdb || normalizeNumericId(cinemetaMeta?.tvdb_id);
+        const idToken = tvdbId ? `{TvdbId:${tvdbId}}` : metaIds.imdb && `{ImdbId:${metaIds.imdb}}`;
+        if (idToken) addPlan('tvsearch', { tokens: [idToken], rawQuery: search.dateQuery, byAirDate: true });
+        if (shouldAddTextSearch) search.queries.forEach((rawQuery) => addPlan('search', { rawQuery, byAirDate: true }));
+        return search;
+      };
+      let airDateSearch = canSearchAirDate && airDates.isDailyShow(describeShow()) ? addAirDatePlans() : null;
+
       if (INDEXER_MANAGER_INDEXERS) {
         console.log(`${INDEXER_LOG_PREFIX} Using configured indexers`, INDEXER_MANAGER_INDEXERS);
       } else {
         console.log(`${INDEXER_LOG_PREFIX} Using manager default indexer selection`);
       }
 
-      if (easynewsService.isEasynewsEnabled()) {
+      if (effSources.easynews) {
         const animeSearchableTitles = (isAnimeRequest && animeResolved?.titles)
           ? animeDatabase.getSearchableTitles(animeResolved.titles)
           : [];
@@ -2578,34 +2684,22 @@ async function streamHandler(req, res) {
         }
       }
 
-      // Start Easynews searches in parallel (one per query variant, results merged by guid)
-      let easynewsPromise = null;
+      // Start Easynews searches in parallel, one per query variant
+      const easynewsSearches = [];
+      const easynewsResultLists = [];
       let easynewsSearchStartTs = null;
-      if (easynewsSearchParams) {
-        const { queries, ...sharedParams } = easynewsSearchParams;
+      const startEasynewsSearches = ({ queries, ...sharedParams }) => {
         console.log(`[EASYNEWS] Starting ${queries.length} search(es) in parallel`);
         easynewsSearchStartTs = Date.now();
-        easynewsPromise = Promise.all(
-          queries.map((rawQuery) =>
-            easynewsService.searchEasynews({ ...sharedParams, rawQuery })
-              .catch((err) => {
-                console.warn('[EASYNEWS] Query failed:', rawQuery, err.message);
-                return [];
-              })
-          )
-        ).then((resultArrays) => {
-          const seen = new Set();
-          const merged = resultArrays.flat().filter((r) => {
-            if (!r?.guid || seen.has(r.guid)) return false;
-            seen.add(r.guid);
-            return true;
-          });
-          if (merged.length > 0) {
-            console.log('[EASYNEWS] Retrieved results', { count: merged.length, queries });
-          }
-          return merged;
+        queries.forEach((rawQuery) => {
+          const index = easynewsSearches.length;
+          easynewsSearches.push(easynewsService.searchEasynews({ ...sharedParams, rawQuery })
+            .then((results) => { easynewsResultLists[index] = results; })
+            .catch((err) => console.warn('[EASYNEWS] Query failed:', rawQuery, err.message)));
         });
-      }
+      };
+      if (easynewsSearchParams) startEasynewsSearches(easynewsSearchParams);
+      if (easynewsSearchParams && airDateSearch) startEasynewsSearches({ queries: airDateSearch.queries, airDateSearch });
 
       const deriveResultKey = (result) => {
         if (!result) return null;
@@ -2625,6 +2719,11 @@ async function streamHandler(req, res) {
       const planSummaries = [];
 
       const resultMatchesStrictPlan = (plan, item) => {
+        const releaseTitle = item?.title || item?.Title || '';
+        if (plan?.byAirDate) {
+          return airDates.isReleaseOfDay(releaseTitle, airDateSearch, { checkName: plan.type === 'search' });
+        }
+        if (airDateSearch && airDates.isReleaseOfOtherDay(releaseTitle, airDateSearch)) return false;
         const isTvdbPlan = Array.isArray(plan?.tokens) && plan.tokens.some(t => /^\{TvdbId:/i.test(t));
         // SceneNZBs rebranded to Treasure-Maps — match either name (some users
         // still carry the old display name, new adds use the new one).
@@ -2634,6 +2733,9 @@ async function streamHandler(req, res) {
           const annotated = (item?.season !== undefined || item?.episode !== undefined) ? item : annotateNzbResult(item, 0);
           if (Number(annotated?.season) !== Number(seasonNum) || Number(annotated?.episode) !== Number(episodeNum)) return false;
         }
+        // Some indexers answer an ID search with the whole season. Daily shows are
+        // told apart by their date, since every database counts them its own way.
+        if (type === 'series' && !airDateSearch && isOtherEpisode(releaseTitle, { season: seasonNum, episode: episodeNum })) return false;
         if (!plan?.strictMatch || !plan.strictPhrase) return true;
         const annotated = (item?.parsedTitle || item?.parsedTitleDisplay || item?.season || item?.episode || item?.year)
           ? item
@@ -2736,7 +2838,8 @@ async function streamHandler(req, res) {
           }
         }
         // For series: if the NZB has a year and we know the release year, reject on mismatch (±1 tolerance)
-        if (type === 'series' && Number.isFinite(releaseYear) && Number.isFinite(annotated?.year)) {
+        // unless that year is part of an air date.
+        if (type === 'series' && Number.isFinite(releaseYear) && Number.isFinite(annotated?.year) && !annotated.airDate) {
           if (Math.abs(Number(annotated.year) - Number(releaseYear)) > 1) {
             if (isNewznabDebugEnabled()) {
               console.log(`${INDEXER_LOG_PREFIX} Strict text match failed (series year mismatch)`, {
@@ -2863,137 +2966,152 @@ async function streamHandler(req, res) {
         });
       }
 
-      // Now execute remaining text-based search plans (exclude already-processed ID plans)
-      const remainingPlans = searchPlans.filter(p => !processedIdPlans.has(`${p.type}|${p.query}`));
-      console.log(`${INDEXER_LOG_PREFIX} Executing ${remainingPlans.length} text-based search plan(s)`);
-      const textSearchStartTs = Date.now();
-      const planExecutions = remainingPlans.map((plan) => {
-        console.log(`${INDEXER_LOG_PREFIX} Dispatching plan`, plan);
-        return Promise.allSettled([
-          executeManagerPlanWithBackoff(plan, effSkipManager),
-          executeNewznabPlan(plan),
-        ]).then((settled) => {
-          const managerSet = settled[0];
-          const newznabSet = settled[1];
-          const managerResults = managerSet?.status === 'fulfilled'
-            ? (Array.isArray(managerSet.value?.results) ? managerSet.value.results : (Array.isArray(managerSet.value) ? managerSet.value : []))
-            : [];
-          const newznabResults = newznabSet?.status === 'fulfilled'
-            ? (Array.isArray(newznabSet.value?.results) ? newznabSet.value.results : (Array.isArray(newznabSet.value) ? newznabSet.value : []))
-            : [];
-          // Only filter non-NZB URLs from direct Newznab results — managers (Hydra/Prowlarr)
-          // use their own URL formats that may not end in .nzb
-          const filteredNewznab = NEWZNAB_FILTER_NZB_ONLY
-            ? newznabResults.filter((item) => item && newznabService.isLikelyNzb(item.downloadUrl))
-            : newznabResults;
-          const combinedResults = [...managerResults, ...filteredNewznab];
-          const errors = [];
-          if (managerSet?.status === 'rejected') {
-            errors.push(`manager: ${managerSet.reason?.message || managerSet.reason}`);
-          } else if (Array.isArray(managerSet?.value?.errors) && managerSet.value.errors.length) {
-            managerSet.value.errors.forEach((err) => errors.push(`manager: ${err}`));
-          }
-          if (newznabSet?.status === 'rejected') {
-            errors.push(`newznab: ${newznabSet.reason?.message || newznabSet.reason}`);
-          } else if (Array.isArray(newznabSet?.value?.errors) && newznabSet.value.errors.length) {
-            newznabSet.value.errors.forEach((err) => errors.push(`newznab: ${err}`));
-          }
-          if (combinedResults.length === 0 && errors.length > 0) {
+      const runSearchPlans = async (plans) => {
+        console.log(`${INDEXER_LOG_PREFIX} Executing ${plans.length} text-based search plan(s)`);
+        const textSearchStartTs = Date.now();
+        const planExecutions = plans.map((plan) => {
+          console.log(`${INDEXER_LOG_PREFIX} Dispatching plan`, plan);
+          return Promise.allSettled([
+            executeManagerPlanWithBackoff(plan, effSkipManager, effSources.managerIndexers),
+            executeNewznabPlan(plan, effSources.indexers),
+          ]).then((settled) => {
+            const managerSet = settled[0];
+            const newznabSet = settled[1];
+            const managerResults = managerSet?.status === 'fulfilled'
+              ? (Array.isArray(managerSet.value?.results) ? managerSet.value.results : (Array.isArray(managerSet.value) ? managerSet.value : []))
+              : [];
+            const newznabResults = newznabSet?.status === 'fulfilled'
+              ? (Array.isArray(newznabSet.value?.results) ? newznabSet.value.results : (Array.isArray(newznabSet.value) ? newznabSet.value : []))
+              : [];
+            // Only filter non-NZB URLs from direct Newznab results — managers (Hydra/Prowlarr)
+            // use their own URL formats that may not end in .nzb
+            const filteredNewznab = NEWZNAB_FILTER_NZB_ONLY
+              ? newznabResults.filter((item) => item && newznabService.isLikelyNzb(item.downloadUrl))
+              : newznabResults;
+            const combinedResults = [...managerResults, ...filteredNewznab];
+            const errors = [];
+            if (managerSet?.status === 'rejected') {
+              errors.push(`manager: ${managerSet.reason?.message || managerSet.reason}`);
+            } else if (Array.isArray(managerSet?.value?.errors) && managerSet.value.errors.length) {
+              managerSet.value.errors.forEach((err) => errors.push(`manager: ${err}`));
+            }
+            if (newznabSet?.status === 'rejected') {
+              errors.push(`newznab: ${newznabSet.reason?.message || newznabSet.reason}`);
+            } else if (Array.isArray(newznabSet?.value?.errors) && newznabSet.value.errors.length) {
+              newznabSet.value.errors.forEach((err) => errors.push(`newznab: ${err}`));
+            }
+            if (combinedResults.length === 0 && errors.length > 0) {
+              return {
+                plan,
+                status: 'rejected',
+                error: new Error(errors.join('; ')),
+                errors,
+                mgrCount: managerResults.length,
+                newznabCount: filteredNewznab.length,
+              };
+            }
             return {
               plan,
-              status: 'rejected',
-              error: new Error(errors.join('; ')),
+              status: 'fulfilled',
+              data: combinedResults,
               errors,
               mgrCount: managerResults.length,
               newznabCount: filteredNewznab.length,
+              newznabEndpoints: Array.isArray(newznabSet?.value?.endpoints) ? newznabSet.value.endpoints : [],
             };
-          }
-          return {
-            plan,
-            status: 'fulfilled',
-            data: combinedResults,
-            errors,
-            mgrCount: managerResults.length,
-            newznabCount: filteredNewznab.length,
-            newznabEndpoints: Array.isArray(newznabSet?.value?.endpoints) ? newznabSet.value.endpoints : [],
-          };
-        });
-      });
-
-      const planResultsSettled = await Promise.all(planExecutions);
-      console.log(`${INDEXER_LOG_PREFIX} Text-based searches completed in ${Date.now() - textSearchStartTs} ms`);
-
-      for (const result of planResultsSettled) {
-        const { plan } = result;
-        if (result.status === 'rejected') {
-          console.error(`${INDEXER_LOG_PREFIX} ❌ Search plan failed`, {
-            message: result.error?.message || result.errors?.join('; ') || result.error,
-            type: plan.type,
-            query: plan.query
           });
+        });
+
+        const planResultsSettled = await Promise.all(planExecutions);
+        console.log(`${INDEXER_LOG_PREFIX} Text-based searches completed in ${Date.now() - textSearchStartTs} ms`);
+
+        for (const result of planResultsSettled) {
+          const { plan } = result;
+          if (result.status === 'rejected') {
+            console.error(`${INDEXER_LOG_PREFIX} ❌ Search plan failed`, {
+              message: result.error?.message || result.errors?.join('; ') || result.error,
+              type: plan.type,
+              query: plan.query
+            });
+            planSummaries.push({
+              planType: plan.type,
+              query: plan.query,
+              total: 0,
+              filtered: 0,
+              uniqueAdded: 0,
+              error: result.error?.message || result.errors?.join('; ') || 'Unknown failure'
+            });
+            continue;
+          }
+
+          const planResults = Array.isArray(result.data) ? result.data : [];
+          console.log(`${INDEXER_LOG_PREFIX} ✅ ${plan.type} returned ${planResults.length} total results for query "${plan.query}"`, {
+            managerCount: result.mgrCount || 0,
+            newznabCount: result.newznabCount || 0,
+            errors: result.errors && result.errors.length ? result.errors : undefined,
+          });
+
+          const filteredResults = planResults.filter((item) => {
+            if (!item || typeof item !== 'object') {
+              return false;
+            }
+            if (!item.downloadUrl) {
+              return false;
+            }
+            return resultMatchesStrictPlan(plan, item);
+          });
+
+          filteredResults.forEach((item) => rawAggregatedResults.push({ result: item, planType: plan.type }));
+
+          let addedCount = 0;
+          if (usingStrictIdMatching) {
+            aggregatedResults.push(...filteredResults.map((item) => ({ result: item, planType: plan.type })));
+            addedCount = filteredResults.length;
+          } else {
+            const beforeSize = resultsByKey.size;
+            for (const item of filteredResults) {
+              const key = deriveResultKey(item);
+              if (!key) continue;
+              if (!resultsByKey.has(key)) {
+                resultsByKey.set(key, { result: item, planType: plan.type });
+              }
+            }
+            addedCount = resultsByKey.size - beforeSize;
+          }
+
           planSummaries.push({
             planType: plan.type,
             query: plan.query,
-            total: 0,
-            filtered: 0,
-            uniqueAdded: 0,
-            error: result.error?.message || result.errors?.join('; ') || 'Unknown failure'
+            total: planResults.length,
+            filtered: filteredResults.length,
+            uniqueAdded: addedCount,
+            managerCount: result.mgrCount || 0,
+            newznabCount: result.newznabCount || 0,
+            errors: result.errors && result.errors.length ? result.errors : undefined,
           });
-          continue;
+          console.log(`${INDEXER_LOG_PREFIX} ✅ Plan summary`, planSummaries[planSummaries.length - 1]);
+          if (result.newznabEndpoints && result.newznabEndpoints.length) {
+            console.log(`${NEWZNAB_LOG_PREFIX} Endpoint results`, result.newznabEndpoints);
+          }
         }
+      };
 
-        const planResults = Array.isArray(result.data) ? result.data : [];
-        console.log(`${INDEXER_LOG_PREFIX} ✅ ${plan.type} returned ${planResults.length} total results for query "${plan.query}"`, {
-          managerCount: result.mgrCount || 0,
-          newznabCount: result.newznabCount || 0,
-          errors: result.errors && result.errors.length ? result.errors : undefined,
-        });
+      // Now execute remaining text-based search plans (exclude already-processed ID plans)
+      await runSearchPlans(searchPlans.filter((plan) => !processedIdPlans.has(`${plan.type}|${plan.query}`)));
 
-        const filteredResults = planResults.filter((item) => {
-          if (!item || typeof item !== 'object') {
-            return false;
-          }
-          if (!item.downloadUrl) {
-            return false;
-          }
-          return resultMatchesStrictPlan(plan, item);
-        });
-
-        filteredResults.forEach((item) => rawAggregatedResults.push({ result: item, planType: plan.type }));
-
-        let addedCount = 0;
-        if (usingStrictIdMatching) {
-          aggregatedResults.push(...filteredResults.map((item) => ({ result: item, planType: plan.type })));
-          addedCount = filteredResults.length;
-        } else {
-          const beforeSize = resultsByKey.size;
-          for (const item of filteredResults) {
-            const key = deriveResultKey(item);
-            if (!key) continue;
-            if (!resultsByKey.has(key)) {
-              resultsByKey.set(key, { result: item, planType: plan.type });
-            }
-          }
-          addedCount = resultsByKey.size - beforeSize;
-        }
-
-        planSummaries.push({
-          planType: plan.type,
-          query: plan.query,
-          total: planResults.length,
-          filtered: filteredResults.length,
-          uniqueAdded: addedCount,
-          managerCount: result.mgrCount || 0,
-          newznabCount: result.newznabCount || 0,
-          errors: result.errors && result.errors.length ? result.errors : undefined,
-        });
-        console.log(`${INDEXER_LOG_PREFIX} ✅ Plan summary`, planSummaries[planSummaries.length - 1]);
-        if (result.newznabEndpoints && result.newznabEndpoints.length) {
-          console.log(`${NEWZNAB_LOG_PREFIX} Endpoint results`, result.newznabEndpoints);
+      // Not every show that is released by air date can be told from its details.
+      const countResults = () => (usingStrictIdMatching ? aggregatedResults.length : resultsByKey.size);
+      if (canSearchAirDate && !airDateSearch && countResults() === 0) {
+        const plansSoFar = searchPlans.length;
+        if (!cinemetaPromise && incomingImdbId) cinemetaMeta = await fetchCinemeta();
+        airDateSearch = addAirDatePlans();
+        if (airDateSearch) {
+          if (easynewsSearchParams) startEasynewsSearches({ queries: airDateSearch.queries, airDateSearch });
+          await runSearchPlans(searchPlans.slice(plansSoFar));
         }
       }
 
-      const aggregationCount = usingStrictIdMatching ? aggregatedResults.length : resultsByKey.size;
+      const aggregationCount = countResults();
       if (aggregationCount === 0) {
         console.warn(`${INDEXER_LOG_PREFIX} ⚠ All ${searchPlans.length} search plans returned no NZB results`);
       } else if (usingStrictIdMatching) {
@@ -3042,21 +3160,20 @@ async function streamHandler(req, res) {
       // Wait for Easynews results if search was started
       // Easynews gets 7s from its start if other searches are done, otherwise waits with them
       const easynewsWaitStartTs = Date.now();
-      if (easynewsPromise) {
+      if (easynewsSearches.length > 0) {
         console.log('[EASYNEWS] Waiting for parallel Easynews search to complete');
         const easynewsElapsedMs = Date.now() - (easynewsSearchStartTs || easynewsWaitStartTs);
         const remainingMs = Math.max(0, easynewsService.EASYNEWS_SEARCH_STANDALONE_TIMEOUT_MS - easynewsElapsedMs);
-        let easynewsResults = [];
-        try {
-          easynewsResults = await Promise.race([
-            easynewsPromise,
-            new Promise((resolve) => setTimeout(() => resolve([]), remainingMs)),
-          ]);
-        } catch (err) {
-          console.warn('[EASYNEWS] Search timed out or failed', err?.message || err);
-        }
+        await Promise.race([Promise.all(easynewsSearches), sleep(remainingMs)]);
         console.log(`[EASYNEWS] Easynews search completed in ${Date.now() - easynewsWaitStartTs} ms`);
-        if (Array.isArray(easynewsResults) && easynewsResults.length > 0) {
+        // A search that is still running does not take the results of the others with it.
+        const seenGuids = new Set();
+        const easynewsResults = easynewsResultLists.flat().filter((result) => {
+          if (!result?.guid || seenGuids.has(result.guid)) return false;
+          seenGuids.add(result.guid);
+          return true;
+        });
+        if (easynewsResults.length > 0) {
           console.log('[EASYNEWS] Adding results to final list', { count: easynewsResults.length });
           easynewsResults.forEach((item) => {
             const enriched = {
@@ -3105,10 +3222,13 @@ async function streamHandler(req, res) {
     // a Korean film). Also pass TMDb runtime so bitrate can be derived from
     // file_size * 8 / runtime — the only way Max-Bitrate filter and Bitrate
     // sort key produce useful results (release names rarely carry explicit
-    // bitrate tokens).
-    const annotateContext = {
+    // bitrate tokens). Cached results come without a TMDb lookup, so they bring
+    // the context they were annotated with.
+    const annotateContext = cachedSearchMeta?.annotateContext || {
+      isSeries: type === 'series',
       originalLanguage: tmdbMetadata?.originalLanguage || null,
       runtimeMinutes: tmdbMetadata?.runtimeMinutes || null,
+      seasonRuntimeMinutes: tmdbMetadata?.seasonRuntimeMinutes || null,
     };
     finalNzbResults = finalNzbResults.map((result, index) => annotateNzbResult(result, index, annotateContext));
 
@@ -3258,6 +3378,45 @@ async function streamHandler(req, res) {
     if (Number.isFinite(INDEXER_MIN_RESULT_SIZE_BYTES) && INDEXER_MIN_RESULT_SIZE_BYTES > 0) {
       finalNzbResults = finalNzbResults.filter(r => !Number.isFinite(r.size) || r.size >= INDEXER_MIN_RESULT_SIZE_BYTES);
     }
+    // Fetch NZBDav history early — needed to skip completed NZBs from triage pool
+    // and filter out failed NZBs from results before building streams
+    const categoryForType = effStreamingMode !== 'native' ? nzbdavService.getNzbdavCategory(type) : null;
+    let historyByTitle = new Map();
+    let failedByTitle = new Map();
+    if (effStreamingMode !== 'native') {
+      try {
+        const [completedResult, failedResult] = await Promise.all([
+          nzbdavService.fetchCompletedNzbdavHistory([categoryForType]),
+          nzbdavService.fetchFailedNzbdavHistory([categoryForType]),
+        ]);
+        historyByTitle = completedResult;
+        failedByTitle = failedResult;
+        if (historyByTitle.size > 0) {
+          console.log(`[NZBDAV] Loaded ${historyByTitle.size} completed NZBs for instant playback detection (category=${categoryForType})`);
+        }
+        if (failedByTitle.size > 0) {
+          console.log(`[NZBDAV] Loaded ${failedByTitle.size} failed NZBs for filtering (category=${categoryForType})`);
+        }
+      } catch (historyError) {
+        console.warn(`[NZBDAV] Unable to load NZBDav history: ${historyError.message}`);
+      }
+    }
+
+    // Filter out NZBs that previously failed in NZBDav — no point showing them to the user.
+    // Done before the per-quality cap, so they do not take the places of working ones.
+    // One that was added again and completed since is fine.
+    if (failedByTitle.size > 0) {
+      const beforeCount = finalNzbResults.length;
+      finalNzbResults = finalNzbResults.filter((result) => {
+        const normalized = normalizeReleaseTitle(result.title);
+        return !normalized || !failedByTitle.has(normalized) || historyByTitle.has(normalized);
+      });
+      const filteredCount = beforeCount - finalNzbResults.length;
+      if (filteredCount > 0) {
+        console.log(`[NZBDAV] Filtered out ${filteredCount} previously-failed NZBs from results`);
+      }
+    }
+
     // Per-quality result cap (NZB_RESOLUTION_LIMIT_PER_QUALITY) — the old
     // engine ran this inside prepareSortedResults; the new sort pipeline
     // doesn't, so we apply it here so existing users get the same cap.
@@ -3288,7 +3447,7 @@ async function streamHandler(req, res) {
       //   indexer: result.indexer,
       //   resolution: result.resolution || result.release?.resolution || null,
       //   sizeGb: result.size ? (result.size / (1024 * 1024 * 1024)).toFixed(2) : null,
-      //   languages: result.release?.languages || [],
+      //   languages: result.languages || [],
       //   indexerLanguage: result.language || null,
       //   preferredMatches: resolvedPreferredLanguages.length > 0 ? getPreferredLanguageMatches(result, resolvedPreferredLanguages) : [],
       // }));
@@ -3331,43 +3490,6 @@ async function streamHandler(req, res) {
       : combinedHealthTokens;
     const healthIndexerSet = new Set((combinedHealthTokens || []).map((token) => normalizeIndexerToken(token)).filter(Boolean));
     console.log(`[NZB TRIAGE] Easynews health check mode: ${EASYNEWS_TREAT_AS_INDEXER ? 'ENABLED' : 'DISABLED'}`);
-
-    // Fetch NZBDav history early — needed to skip completed NZBs from triage pool
-    // and filter out failed NZBs from results before building streams
-    const categoryForType = effStreamingMode !== 'native' ? nzbdavService.getNzbdavCategory(type) : null;
-    let historyByTitle = new Map();
-    let failedByTitle = new Map();
-    if (effStreamingMode !== 'native') {
-      try {
-        const [completedResult, failedResult] = await Promise.all([
-          nzbdavService.fetchCompletedNzbdavHistory([categoryForType]),
-          nzbdavService.fetchFailedNzbdavHistory([categoryForType]),
-        ]);
-        historyByTitle = completedResult;
-        failedByTitle = failedResult;
-        if (historyByTitle.size > 0) {
-          console.log(`[NZBDAV] Loaded ${historyByTitle.size} completed NZBs for instant playback detection (category=${categoryForType})`);
-        }
-        if (failedByTitle.size > 0) {
-          console.log(`[NZBDAV] Loaded ${failedByTitle.size} failed NZBs for filtering (category=${categoryForType})`);
-        }
-      } catch (historyError) {
-        console.warn(`[NZBDAV] Unable to load NZBDav history: ${historyError.message}`);
-      }
-    }
-
-    // Filter out NZBs that previously failed in NZBDav — no point showing them to the user
-    if (failedByTitle.size > 0) {
-      const beforeCount = finalNzbResults.length;
-      finalNzbResults = finalNzbResults.filter((result) => {
-        const normalized = normalizeReleaseTitle(result.title);
-        return !normalized || !failedByTitle.has(normalized);
-      });
-      const filteredCount = beforeCount - finalNzbResults.length;
-      if (filteredCount > 0) {
-        console.log(`[NZBDAV] Filtered out ${filteredCount} previously-failed NZBs from results`);
-      }
-    }
 
     // Build rank map before any triage filtering so both mounted and
     // health-checked candidates share the same authoritative rank source.
@@ -3647,6 +3769,7 @@ async function streamHandler(req, res) {
         triageDecisionsSnapshot: cacheReadyDecisionEntries,
         movieTitle: movieTitle || null,
         releaseYear: releaseYear || null,
+        annotateContext,
       }
       : null;
 
@@ -3667,7 +3790,7 @@ async function streamHandler(req, res) {
       const sizeInGB = result.size ? (result.size / 1073741824).toFixed(2) : null;
       const sizeString = sizeInGB ? `${sizeInGB} GB` : 'Size Unknown';
       const releaseInfo = result.release || {};
-      const releaseLanguages = Array.isArray(releaseInfo.languages) ? releaseInfo.languages : [];
+      const releaseLanguages = result.languages || releaseInfo.languages || [];
       const releaseLanguageLabels = resolveLanguageLabels(releaseLanguages);
       const sourceLanguage = result.language || null;
       const sourceLanguageLabel = resolveLanguageLabel(sourceLanguage);
@@ -3706,6 +3829,10 @@ async function streamHandler(req, res) {
       });
 
       baseParams.set('downloadUrl', result.downloadUrl);
+      if (requestedEpisode) {
+        baseParams.set('season', String(requestedEpisode.season));
+        baseParams.set('episode', String(requestedEpisode.episode));
+      }
       if (effAutoAdvanceEnabled && contentKey) baseParams.set('contentKey', contentKey);
       if (result.guid) baseParams.set('guid', result.guid);
       if (result.size) baseParams.set('size', String(result.size));
@@ -3771,19 +3898,8 @@ async function streamHandler(req, res) {
 
       const archiveFindings = triageInfo?.archiveFindings || [];
       const archiveStatuses = archiveFindings.map((finding) => String(finding?.status || '').toLowerCase());
-      const archiveFailureTokens = new Set([
-        'rar-compressed',
-        'rar-encrypted',
-        'rar-solid',
-        'sevenzip-unsupported',
-        'archive-not-found',
-        'archive-no-segments',
-        'rar-insufficient-data',
-        'rar-header-not-found',
-      ]);
-      const passedArchiveCheck = archiveStatuses.some((status) => status === 'rar-stored' || status === 'sevenzip-signature-ok');
-      const failedArchiveCheck = (triageInfo?.blockers || []).some((blocker) => archiveFailureTokens.has(blocker))
-        || archiveStatuses.some((status) => archiveFailureTokens.has(status));
+      const passedArchiveCheck = archiveStatuses.includes('rar-stored') || archiveStatuses.includes('sevenzip-stored');
+      const failedArchiveCheck = (triageInfo?.blockers || []).some((blocker) => /^(?:rar|sevenzip|zip)-/.test(blocker));
       let archiveCheckStatus = 'not-run';
       if (triageInfo) {
         if (failedArchiveCheck) archiveCheckStatus = 'failed';
@@ -3793,8 +3909,7 @@ async function streamHandler(req, res) {
 
       const missingArticlesFailure = (triageInfo?.blockers || []).includes('missing-articles')
         || archiveStatuses.includes('segment-missing');
-      const missingArticlesSuccess = archiveStatuses.includes('segment-ok')
-        || archiveStatuses.includes('sevenzip-untested');
+      const missingArticlesSuccess = archiveStatuses.includes('segment-ok');
       let missingArticlesStatus = 'not-run';
       if (triageInfo) {
         if (missingArticlesFailure) missingArticlesStatus = 'failed';
@@ -4102,7 +4217,7 @@ async function streamHandler(req, res) {
         // plain HTTP, fall back to the indexer's direct HTTPS link (Stremio refuses
         // to play HTTP addon URLs).
         const nativeNzbUrl = /^https:/i.test(addonBaseUrl)
-          ? `${addonBaseUrl}${ADDON_STREAM_TOKEN ? `/${ADDON_STREAM_TOKEN}` : ''}/nzb/fetch/${encodeStreamParams(new URLSearchParams({ downloadUrl: result.downloadUrl, filename: result.title || '' }))}`
+          ? `${addonBaseUrl}${ADDON_STREAM_TOKEN ? `/${ADDON_STREAM_TOKEN}` : ''}/nzb/fetch/${encodeStreamParams(new URLSearchParams({ downloadUrl: result.downloadUrl, filename: result.title || '', indexerId: result.indexerId || result.indexer || '' }))}`
           : result.downloadUrl;
         stream = {
           name: formattedName,
@@ -4299,7 +4414,9 @@ async function streamHandler(req, res) {
 
     const responsePayload = { streams };
     if (streamCacheKey && cacheMeta && streams.length > 0) {
-      cache.setStreamCacheEntry(streamCacheKey, responsePayload, cacheMeta);
+      cache.setStreamCacheEntry(streamCacheKey, responsePayload, cacheMeta, {
+        expiresAt: usingCachedSearchResults ? cachedStreamEntry?.expiresAt : null,
+      });
     } else if (streamCacheKey && cacheMeta) {
       console.log('[CACHE] Skipping stream cache write for empty stream payload', { type, id });
     }
@@ -4375,6 +4492,10 @@ async function streamHandler(req, res) {
             historyByTitle,
             completedCandidates,
             rankByUrl: resultRankByUrl,
+            // The default limit fits one batch. A lower one is a wish to save
+            // grabs, so it holds for the whole title.
+            grabLimits: new Map([...paidIndexerLimitMap].filter(([, limit]) => limit < DEFAULT_GRAB_LIMIT)),
+            getIndexerKey,
             onDecision: (url, decision) => {
               // Cache verified NZB payloads to disk for durability
               if (decision?.status === 'verified' && typeof decision.nzbPayload === 'string') {
@@ -4443,35 +4564,17 @@ async function streamHandler(req, res) {
       && effStreamingMode !== 'native' && finalNzbResults.length > 1) {
       const existingAutoAdvance = autoAdvanceQueue.getSession(contentKey);
       if (!existingAutoAdvance) {
-        // When triage ran, put verified NZBs first so auto-advance prefers them
-        let orderedResults = finalNzbResults;
-        if (triageDecisions && triageDecisions.size > 0) {
-          const verified = [];
-          const unverified = [];
-          const blocked = [];
-          for (const r of finalNzbResults) {
-            const decision = triageDecisions.get(r.downloadUrl);
-            if (decision && decision.status === 'verified') {
-              verified.push(r);
-            } else if (decision && decision.status === 'blocked') {
-              blocked.push(r);
-            } else {
-              unverified.push(r);
-            }
-          }
-          orderedResults = [...verified, ...unverified, ...blocked];
-          if (verified.length > 0 || blocked.length > 0) {
-            console.log(`[AUTO-ADVANCE] Reordered candidates: ${verified.length} verified first, then ${unverified.length} unverified, then ${blocked.length} blocked last`);
-          }
-        }
-        const autoAdvanceCandidates = orderedResults.map((r) => {
+        // The session itself puts verified NZBs first and blocked ones last.
+        const autoAdvanceCandidates = finalNzbResults.map((r, rank) => {
           const decision = triageDecisions ? triageDecisions.get(r.downloadUrl) : null;
           return {
             downloadUrl: r.downloadUrl,
             title: r.title,
             category: categoryForType,
             size: r.size,
+            indexerId: r.indexerId || r.indexer || null,
             triageStatus: decision?.status || 'not-run',
+            rank,
           };
         });
         const queueToNzbdavAutoAdvance = async (candidate) => {
@@ -4670,35 +4773,134 @@ function isStreamStartRequest(req) {
   return Boolean(m) && Number(m[1]) === 0;
 }
 
+// Runs the stream list for a title outside a request, health check included.
+async function listStreams({ type, id, profileName }) {
+  let payload = null;
+  const res = {
+    status() { return this; },
+    json(body) { payload = body; return this; },
+  };
+  await streamHandler({ params: { type, id }, query: {}, headers: {}, profileName }, res);
+  // The health check starts in a setImmediate once the list has been sent.
+  await new Promise((resolve) => setImmediate(resolve));
+  return payload?.streams || [];
+}
+
+const smartPlayRecovery = createSmartPlayRecovery({
+  listStreams,
+  getSession: (contentKey) => backgroundTriage.getSession(contentKey),
+  decodeParams: decodeStreamParams,
+});
+
+// contentKey -> number of requests that are starting playback right now
+const smartPlayStarts = new Map();
+
+// What a link of ours stands for: the encrypted part of its address.
+function readLinkParams(req) {
+  return decodeStreamParams(req.params.encodedParams) || {};
+}
+
+function isHeadRequest(req) {
+  return (req.method || 'GET').toUpperCase() === 'HEAD';
+}
+
+// Infinidysk no longer has a file it had before. Forgets every pointer to it, so
+// that the release is added again when it is picked again.
+function forgetMount(downloadUrl, category, requestedEpisode, session = null) {
+  cache.forgetNzbdavStream(nzbdavService.buildNzbdavCacheKey(downloadUrl, category, requestedEpisode));
+  prefetchedNzbdavJobs.delete(downloadUrl);
+  session?.markGone(downloadUrl);
+}
+
+// Answers a HEAD request for a file whose size is known already.
+function sendStreamHead(res, file, title) {
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', inferMimeType(file.fileName || title || 'stream'));
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Content-Type,Accept-Ranges');
+  res.setHeader('Content-Disposition', buildContentDisposition(file.fileName || 'stream'));
+  if (Number.isFinite(file.size)) {
+    res.setHeader('Content-Length', String(file.size));
+    res.setHeader('X-Total-Length', String(file.size));
+  }
+  res.status(200).end();
+}
+
 // --- Smart Play endpoint ---
 // When user clicks Smart Play, wait for the first healthy NZB from the background triage session,
 // then proxy the stream. If that stream fails, try the next auto-advance automatically.
 async function handleSmartPlay(req, res) {
-  if (req.params.encodedParams && !req.query.contentKey) {
-    const decoded = decodeStreamParams(req.params.encodedParams);
-    if (decoded && typeof decoded === 'object') {
-      Object.assign(req.query, decoded);
-    }
-  }
+  const params = readLinkParams(req);
   // Per-profile protection — the profile travels in the callback URL (stripped by the
   // middleware). Unknown/absent profile -> global protection (don't break playback).
   const profileEff = req.profileName ? profileManager.getEffectiveConfig(req.profileName) : null;
   const effProtection = resolveRequestProtection(profileEff);
-  const { contentKey, type = 'movie', id = '' } = req.query;
+  const { contentKey, type = 'movie', id = '' } = params;
   if (!contentKey) {
     res.status(400).json({ error: 'Missing contentKey parameter' });
     return;
   }
 
-  const requestedEpisode = parseRequestedEpisode(type, id, req.query || {});
+  const requestedEpisode = parseRequestedEpisode(type, id, params);
 
+  const isStart = isStreamStartRequest(req);
+  const pinKey = playbackPins.buildPinKey(contentKey);
+  const category = nzbdavService.getNzbdavCategory(type);
+  // Plays a file and makes the rest of this link's requests use it as well.
+  const play = async (file) => {
+    if (playbackPins.get(pinKey) !== file) playbackPins.set(pinKey, contentKey, file);
+    try {
+      await nzbdavService.proxyNzbdavStream(req, res, file.viewPath, file.fileName || '');
+    } catch (error) {
+      if (error?.isNzbdavFailure) {
+        playbackPins.remove(pinKey, file);
+        forgetMount(file.downloadUrl, category, requestedEpisode, backgroundTriage.getSession(contentKey));
+      }
+      throw error;
+    }
+  };
+
+  if (isStart) smartPlayStarts.set(contentKey, (smartPlayStarts.get(contentKey) || 0) + 1);
   try {
-    // Look up the background triage session
+    if (!isStart) {
+      // A start that is still picking a release: wait for its choice.
+      const isPicking = () => smartPlayStarts.has(contentKey)
+        && !playbackPins.get(pinKey) && !smartPlayRecovery.getTarget(contentKey);
+      while (isPicking() && !res.destroyed) await sleep(250);
+    }
+    const pinned = playbackPins.get(pinKey, { isStart });
+    if (pinned) {
+      try {
+        await play(pinned);
+        return;
+      } catch (error) {
+        if (!isStart || !error?.isNzbdavFailure || res.headersSent || res.destroyed) throw error;
+        console.warn(`[SMART-PLAY] ${pinned.title || pinned.downloadUrl} does not play any more: ${error.message}`);
+      }
+    } else if (!isStart && !smartPlayRecovery.getTarget(contentKey)) {
+      // The player is in the middle of a file that is no longer known, and a
+      // new pick may be another file. An error makes it start over.
+      console.warn(`[SMART-PLAY] The file ${contentKey} was playing is no longer known; the player has to start over`);
+      res.status(502).json({ error: 'Smart Play session expired, start playback again' });
+      return;
+    }
+
     let bgSession = backgroundTriage.getSession(contentKey);
+    if (!bgSession && !smartPlayRecovery.getTarget(contentKey)) {
+      console.log(`[SMART-PLAY] No session for ${contentKey}, building the stream list again`);
+      await smartPlayRecovery.recover(contentKey, { type, id, profileName: req.profileName });
+      bgSession = backgroundTriage.getSession(contentKey);
+    }
+
+    if (bgSession && isStart) smartPlayRecovery.forgetTarget(contentKey);
+    const target = smartPlayRecovery.getTarget(contentKey);
+    if (target) {
+      return await streamRelease(req, res, { ...target, contentKey });
+    }
     if (!bgSession) {
-      // No background session — fall through to regular stream handler
-      console.warn(`[SMART-PLAY] No background session found for ${contentKey}, falling back to regular stream`);
-      return handleNzbdavStream(req, res);
+      const error = new Error('No playable release found');
+      error.isNzbdavFailure = true;
+      throw error;
     }
 
     console.log(`[SMART-PLAY] Waiting for ready NZB for ${contentKey}...`);
@@ -4710,19 +4912,13 @@ async function handleSmartPlay(req, res) {
     const peekedSlot = bgSession.peekReady();
     if (peekedSlot && peekedSlot.viewPath) {
       console.log(`[SMART-PLAY] Instant stream from ready slot: ${peekedSlot.title || peekedSlot.downloadUrl}`);
-      if ((req.method || 'GET').toUpperCase() === 'HEAD') {
-        const inferredMime = inferMimeType(peekedSlot.fileName || peekedSlot.title || 'stream');
-        const totalSize = Number.isFinite(peekedSlot.size) ? peekedSlot.size : undefined;
-        res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('Content-Type', inferredMime);
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Content-Type,Accept-Ranges');
-        if (Number.isFinite(totalSize)) res.setHeader('Content-Length', String(totalSize));
-        res.status(200).end();
+      if (isHeadRequest(req)) {
+        playbackPins.set(pinKey, contentKey, peekedSlot);
+        sendStreamHead(res, peekedSlot, peekedSlot.title);
         return;
       }
       try {
-        await nzbdavService.proxyNzbdavStream(req, res, peekedSlot.viewPath, peekedSlot.fileName || '');
+        await play(peekedSlot);
         return;
       } catch (proxyErr) {
         // Client disconnected — no point retrying on a dead response
@@ -4739,7 +4935,7 @@ async function handleSmartPlay(req, res) {
       const rank = bgSession._getRank(candidate.downloadUrl);
       console.log(`[SMART-PLAY] ${label} — trying mounted candidate (rank=${rank}): ${candidate.title}`);
       try {
-        const slot = await bgSession.nzbdavOptions.queueToNzbdav(candidate);
+        let slot = await bgSession.nzbdavOptions.queueToNzbdav(candidate);
         if (slot?.viewPath) {
           // Only activate verified auto-advance as a safety net if the mounted candidate
           // does NOT already outrank the best verified. When mounted is the top choice,
@@ -4760,7 +4956,15 @@ async function handleSmartPlay(req, res) {
               bgSession.autoAdvanceSession.activate();
             }
           }
-          await nzbdavService.proxyNzbdavStream(req, res, slot.viewPath, slot.fileName || '');
+          const playSlot = () => play({ ...slot, title: candidate.title, downloadUrl: candidate.downloadUrl });
+          try {
+            await playSlot();
+          } catch (goneError) {
+            if (!goneError?.isNzbdavFailure || res.headersSent || res.destroyed) throw goneError;
+            // Removed from Infinidysk since: add it again, once.
+            slot = await bgSession.nzbdavOptions.queueToNzbdav(candidate);
+            await playSlot();
+          }
           return true;
         }
         console.warn(`[SMART-PLAY] ${label} mounted candidate returned no viewPath, falling back to verified`);
@@ -4835,11 +5039,8 @@ async function handleSmartPlay(req, res) {
       const bestVerified = playable.bestVerified || bgSession.getBestVerified();
       if (bestVerified) {
         console.log(`[SMART-PLAY] Top-ranked mode — queueing best verified NZB (rank=${bgSession._getRank(bestVerified.downloadUrl)}): ${bestVerified.title}`);
-        if (bgSession.autoAdvanceSession) {
-          bgSession.autoAdvanceSession.prioritizeCandidate(bestVerified.downloadUrl);
-          if (!bgSession.autoAdvanceSession.activated) {
-            bgSession.autoAdvanceSession.activate();
-          }
+        if (bgSession.autoAdvanceSession && !bgSession.autoAdvanceSession.activated) {
+          bgSession.autoAdvanceSession.activate();
         }
       } else {
         console.warn(`[SMART-PLAY] Top-ranked mode — no verified candidates found for ${contentKey}`);
@@ -4877,44 +5078,24 @@ async function handleSmartPlay(req, res) {
     console.log(`[SMART-PLAY] Ready slot found: ${readySlot.title || readySlot.downloadUrl}`);
 
     // Stream the ready slot's video
-    if ((req.method || 'GET').toUpperCase() === 'HEAD') {
-      const inferredMime = inferMimeType(readySlot.fileName || readySlot.title || 'stream');
-      const totalSize = Number.isFinite(readySlot.size) ? readySlot.size : undefined;
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Content-Type', inferredMime);
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Content-Type,Accept-Ranges');
-      if (Number.isFinite(totalSize)) {
-        res.setHeader('Content-Length', String(totalSize));
-      }
-      res.status(200).end();
+    if (isHeadRequest(req)) {
+      playbackPins.set(pinKey, contentKey, readySlot);
+      sendStreamHead(res, readySlot, readySlot.title);
       return;
     }
 
     try {
-      await nzbdavService.proxyNzbdavStream(req, res, readySlot.viewPath, readySlot.fileName || '');
+      await play(readySlot);
     } catch (proxyError) {
-      if (proxyError?.isNzbdavFailure || proxyError?.code === 'ERR_STREAM_PREMATURE_CLOSE') {
-        // Only auto-advance to a different release at the START of a stream.
-        // Byte offsets aren't portable across releases, so substituting into a
-        // mid-file range would answer this offset with another release's bytes
-        // and corrupt playback. On a mid-file failure, error out so the player
-        // restarts from byte 0 (where a verified release can be swapped in).
-        if (!isStreamStartRequest(req)) {
-          console.warn(`[SMART-PLAY] Mid-file failure for ${readySlot.title}; not auto-advancing (byte offsets aren't portable) — erroring so the player restarts.`);
-          if (!res.headersSent) res.status(502).json({ error: sanitizeErrorForClient(proxyError) });
-          else res.end();
-          return;
-        }
-        // Mark as failed and try the next auto-advance
+      if (proxyError?.isNzbdavFailure) {
+        // play() has told the session, which adds this release again or takes the next one.
         console.warn(`[SMART-PLAY] Stream failed for ${readySlot.title}: ${proxyError.message}, trying next auto-advance...`);
-        bgSession.markFailed(readySlot.downloadUrl);
 
         try {
           const nextSlot = await bgSession.waitForReady(60000);
           console.log(`[SMART-PLAY] Auto-advance slot: ${nextSlot.title || nextSlot.downloadUrl}`);
           if (!res.headersSent) {
-            await nzbdavService.proxyNzbdavStream(req, res, nextSlot.viewPath, nextSlot.fileName || '');
+            await play(nextSlot);
           }
         } catch (autoAdvanceError) {
           if (!res.headersSent) {
@@ -4935,35 +5116,42 @@ async function handleSmartPlay(req, res) {
       console.error(`[SMART-PLAY] Error for ${contentKey}:`, error.message);
     }
     if (!res.headersSent) {
-      if (error?.isNzbdavFailure) {
+      // The failure video's bytes do not belong in the middle of another file.
+      if (error?.isNzbdavFailure && !isStart) {
+        res.status(502).json({ error: sanitizeErrorForClient(error) });
+      } else if (error?.isNzbdavFailure) {
         const served = await nzbdavService.streamFailureVideo(req, res, error);
         if (!served) res.status(502).json({ error: sanitizeErrorForClient(error) });
       } else {
         res.status(500).json({ error: sanitizeErrorForClient(error) });
       }
     }
+  } finally {
+    if (isStart) {
+      const others = smartPlayStarts.get(contentKey) - 1;
+      if (others > 0) smartPlayStarts.set(contentKey, others);
+      else smartPlayStarts.delete(contentKey);
+    }
   }
 }
 
-async function handleNzbdavStream(req, res) {
-  // Decode base64url encoded params from path if present
-  if (req.params.encodedParams && !req.query.downloadUrl) {
-    const decoded = decodeStreamParams(req.params.encodedParams);
-    if (decoded && typeof decoded === 'object') {
-      Object.assign(req.query, decoded);
-    }
-  }
+function handleNzbdavStream(req, res) {
+  return streamRelease(req, res, readLinkParams(req));
+}
+
+// `params`: what a link of ours says about the release.
+async function streamRelease(req, res, params) {
   // Per-profile protection — profile travels in the callback URL (stripped by the
   // middleware). Unknown/absent profile -> global protection (don't break playback).
   const profileEff = req.profileName ? profileManager.getEffectiveConfig(req.profileName) : null;
   const effProtection = resolveRequestProtection(profileEff);
-  let { downloadUrl, type = 'movie', id = '', title = 'NZB Stream' } = req.query;
-  const easynewsPayload = typeof req.query.easynewsPayload === 'string' ? req.query.easynewsPayload : null;
-  const declaredSize = Number(req.query.size);
+  let { downloadUrl, type = 'movie', id = '', title = 'NZB Stream' } = params;
+  const easynewsPayload = typeof params.easynewsPayload === 'string' ? params.easynewsPayload : null;
+  const declaredSize = Number(params.size);
 
-  const historyNzoId = req.query.historyNzoId;
+  const historyNzoId = params.historyNzoId;
   if (!downloadUrl && !historyNzoId) {
-    res.status(400).json({ error: 'downloadUrl or historyNzoId query parameter is required' });
+    res.status(400).json({ error: 'Invalid stream link, open the title again to get a new one' });
     return;
   }
   if (!downloadUrl && historyNzoId) {
@@ -4972,42 +5160,59 @@ async function handleNzbdavStream(req, res) {
 
   // Compute cache key outside try so the catch block can cache auto-advance results
   const category = nzbdavService.getNzbdavCategory(type);
-  const requestedEpisode = parseRequestedEpisode(type, id, req.query || {});
+  const requestedEpisode = parseRequestedEpisode(type, id, params);
   const cacheKey = nzbdavService.buildNzbdavCacheKey(downloadUrl, category, requestedEpisode);
+  // The release that took this one's place, for this profile and title only.
+  const pinKey = params.contentKey ? playbackPins.buildPinKey(params.contentKey, cacheKey) : null;
+  const forgetReplacement = (file) => {
+    playbackPins.remove(pinKey, file);
+    const { contentKey } = params;
+    forgetMount(file.downloadUrl, category, requestedEpisode,
+      backgroundTriage.getSession(contentKey) || autoAdvanceQueue.getSession(contentKey));
+  };
 
   try {
-    // Check NZBDav stream cache first — a previous auto-advance success may be cached here
-    const cachedStream = cache.getCachedNzbdavStream(cacheKey);
-    if (cachedStream) {
-      if ((req.method || 'GET').toUpperCase() === 'HEAD') {
-        const inferredMime = inferMimeType(cachedStream.fileName || title || 'stream');
-        const totalSize = Number.isFinite(cachedStream.size) ? cachedStream.size : undefined;
-        res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('Content-Type', inferredMime);
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Content-Type,Accept-Ranges');
-        res.setHeader('Content-Disposition', buildContentDisposition(cachedStream.fileName || 'stream'));
-        if (Number.isFinite(totalSize)) {
-          res.setHeader('Content-Length', String(totalSize));
-          res.setHeader('X-Total-Length', String(totalSize));
-        }
-        res.status(200).end();
+    const replacement = pinKey && playbackPins.get(pinKey, { isStart: isStreamStartRequest(req) });
+    if (replacement) {
+      if (isHeadRequest(req)) {
+        sendStreamHead(res, replacement, title);
         return;
       }
-      await nzbdavService.proxyNzbdavStream(req, res, cachedStream.viewPath, cachedStream.fileName || '');
+      try {
+        await nzbdavService.proxyNzbdavStream(req, res, replacement.viewPath, replacement.fileName || '');
+      } catch (replacementError) {
+        if (replacementError?.isNzbdavFailure) forgetReplacement(replacement);
+        throw replacementError;
+      }
       return;
+    }
+
+    const cachedStream = cache.getCachedNzbdavStream(cacheKey);
+    if (cachedStream) {
+      if (isHeadRequest(req)) {
+        sendStreamHead(res, cachedStream, title);
+        return;
+      }
+      try {
+        await nzbdavService.proxyNzbdavStream(req, res, cachedStream.viewPath, cachedStream.fileName || '');
+        return;
+      } catch (cachedError) {
+        if (cachedError?.upstreamStatus !== 404) throw cachedError;
+        console.warn(`[NZBDAV] ${cachedStream.viewPath} is gone, mounting it again`);
+        forgetMount(downloadUrl, category, requestedEpisode);
+      }
     }
 
     let existingSlotHint = historyNzoId
       ? {
         nzoId: historyNzoId,
-        jobName: req.query.historyJobName,
-        category: req.query.historyCategory
+        jobName: params.historyJobName,
+        category: params.historyCategory
       }
       : null;
 
     // Check if health check already blocked this NZB — skip straight to auto-advance
-    const contentKey = req.query.contentKey || null;
+    const contentKey = params.contentKey || null;
     if (effProtection.autoAdvanceEnabled && contentKey) {
       const bgSession = backgroundTriage.getSession(contentKey);
       const fbSession = autoAdvanceQueue.getSession(contentKey);
@@ -5038,6 +5243,7 @@ async function handleNzbdavStream(req, res) {
           nzoId: prefetchedSlotHint.nzoId,
           jobName: prefetchedSlotHint.jobName,
           category: prefetchedSlotHint.category,
+          mayBeQueued: true,
         };
       }
     }
@@ -5078,6 +5284,7 @@ async function handleNzbdavStream(req, res) {
         requestedEpisode,
         existingSlot: existingSlotHint,
         inlineCachedEntry: inlineEasynewsEntry,
+        indexerId: params.indexerId || null,
       })
     );
 
@@ -5090,19 +5297,8 @@ async function handleNzbdavStream(req, res) {
       });
     }
 
-    if ((req.method || 'GET').toUpperCase() === 'HEAD') {
-      const inferredMime = inferMimeType(streamData.fileName || title || 'stream');
-      const totalSize = Number.isFinite(streamData.size) ? streamData.size : undefined;
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Content-Type', inferredMime);
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Content-Type,Accept-Ranges');
-      res.setHeader('Content-Disposition', buildContentDisposition(streamData.fileName || 'stream'));
-      if (Number.isFinite(totalSize)) {
-        res.setHeader('Content-Length', String(totalSize));
-        res.setHeader('X-Total-Length', String(totalSize));
-      }
-      res.status(200).end();
+    if (isHeadRequest(req)) {
+      sendStreamHead(res, streamData, title);
       return;
     }
 
@@ -5118,7 +5314,7 @@ async function handleNzbdavStream(req, res) {
       }
 
       // Auto-advance: check if there's a background triage session or auto-advance session with backup NZBs
-      const contentKey = req.query.contentKey || null;
+      const contentKey = params.contentKey || null;
       const bgSession = effProtection.autoAdvanceEnabled && contentKey ? backgroundTriage.getSession(contentKey) : null;
       const fbSession = effProtection.autoAdvanceEnabled && contentKey && !bgSession ? autoAdvanceQueue.getSession(contentKey) : null;
       const activeSession = bgSession || fbSession;
@@ -5129,10 +5325,10 @@ async function handleNzbdavStream(req, res) {
       // failure falls through to an error below so the player restarts from 0.
       if (activeSession && isStreamStartRequest(req) && !res.headersSent) {
         console.log(`[AUTO-ADVANCE] Attempting auto-advance for ${contentKey}...`);
-        // Mark the clicked URL as failed
-        activeSession.markFailed(downloadUrl);
         try {
-          const autoAdvanceSlot = await activeSession.waitForReady(60000);
+          const autoAdvanceSlot = bgSession
+            ? await bgSession.waitForReplacement(downloadUrl, 60000)
+            : await fbSession.waitForReplacement(downloadUrl, null, 60000);
           console.log(`[AUTO-ADVANCE] Using auto-advance: ${autoAdvanceSlot.title || autoAdvanceSlot.downloadUrl}`);
 
           // If the slot was marked externally ready (e.g. by prefetch), it only has
@@ -5149,7 +5345,7 @@ async function handleNzbdavStream(req, res) {
               requestedEpisode
             );
             const existingSlot = prefetchJob?.nzoId
-              ? { nzoId: prefetchJob.nzoId, jobName: prefetchJob.jobName, category: prefetchJob.category }
+              ? { nzoId: prefetchJob.nzoId, jobName: prefetchJob.jobName, category: prefetchJob.category, mayBeQueued: true }
               : null;
             const cachedEntry = diskNzbCache.getFromDisk(autoAdvanceSlot.downloadUrl);
             resolvedSlot = await cache.getOrCreateNzbdavStream(fbCacheKey, () =>
@@ -5160,23 +5356,22 @@ async function handleNzbdavStream(req, res) {
                 requestedEpisode,
                 existingSlot,
                 inlineCachedEntry: cachedEntry,
+                indexerId: autoAdvanceSlot.indexerId || null,
               })
             );
           }
 
-          // Cache the auto-advance stream data under the original URL's cache key
-          // so subsequent byte-range requests resolve instantly without repeating auto-advance
-          cache.cacheNzbdavStreamResult(cacheKey, {
-            nzoId: resolvedSlot.nzoId || null,
-            category: resolvedSlot.category || category,
-            jobName: resolvedSlot.jobName || resolvedSlot.title,
-            viewPath: resolvedSlot.viewPath,
-            size: resolvedSlot.size,
-            fileName: resolvedSlot.fileName,
-          });
+          // The requests that follow for this link have to get the same file.
+          const replacement = { ...resolvedSlot, downloadUrl: autoAdvanceSlot.downloadUrl };
+          playbackPins.set(pinKey, contentKey, replacement);
 
           if (!res.headersSent && !res.destroyed) {
-            await nzbdavService.proxyNzbdavStream(req, res, resolvedSlot.viewPath, resolvedSlot.fileName || '');
+            try {
+              await nzbdavService.proxyNzbdavStream(req, res, replacement.viewPath, replacement.fileName || '');
+            } catch (replacementError) {
+              if (replacementError?.isNzbdavFailure) forgetReplacement(replacement);
+              throw replacementError;
+            }
           }
           return;
         } catch (autoAdvanceErr) {
@@ -5235,12 +5430,12 @@ async function handleNzbdavStream(req, res) {
   }
 }
 
-['/:token/nzb/stream/:encodedParams/:filename', '/:token/nzb/stream/:filename', '/nzb/stream/:encodedParams/:filename', '/nzb/stream/:filename', '/:token/nzb/stream', '/nzb/stream'].forEach((route) => {
+['/:token/nzb/stream/:encodedParams/:filename', '/nzb/stream/:encodedParams/:filename'].forEach((route) => {
   app.get(route, handleNzbdavStream);
   app.head(route, handleNzbdavStream);
 });
 
-['/:token/nzb/smartplay/:encodedParams/:filename', '/nzb/smartplay/:encodedParams/:filename', '/:token/nzb/smartplay', '/nzb/smartplay'].forEach((route) => {
+['/:token/nzb/smartplay/:encodedParams/:filename', '/nzb/smartplay/:encodedParams/:filename'].forEach((route) => {
   app.get(route, handleSmartPlay);
   app.head(route, handleSmartPlay);
 });
@@ -5266,11 +5461,13 @@ async function handleNzbFetch(req, res) {
     if (cachedEntry?.payloadBuffer) {
       buffer = cachedEntry.payloadBuffer; // reuse verified payload — no re-download
     } else {
-      const response = await axios.get(decoded.downloadUrl, {
+      const route = resolveDownloadRoute({ indexerId: decoded.indexerId, downloadUrl: decoded.downloadUrl });
+      const response = await fetchNzb(decoded.downloadUrl, route, {
         responseType: 'arraybuffer',
         timeout: 30000,
         maxRedirects: 5,
-        validateStatus: (status) => status >= 200 && status < 400,
+        headers: { 'User-Agent': route.userAgent },
+        validateStatus: (status) => status >= 200 && status < 300,
       });
       buffer = Buffer.from(response.data);
     }
@@ -5336,9 +5533,8 @@ if (!ADDON_SHARED_SECRET) {
   console.error('[SECURITY] ✖ Set ADDON_SHARED_SECRET in your Docker environment or .env file and restart.');
 } else if (ADDON_STREAM_TOKEN && ADDON_STREAM_TOKEN !== ADDON_SHARED_SECRET) {
   console.log('[SECURITY] ✓ Admin token and stream token are separate — good.');
-} else {
-  console.log('[SECURITY] ✓ ADDON_SHARED_SECRET is set.');
 }
+if (getTokenWarning()) console.warn(`[SECURITY] ⚠ ${getTokenWarning()}`);
 
 // Fetch real caps for all enabled indexers in the background at startup
 if (NEWZNAB_ENABLED && ACTIVE_NEWZNAB_CONFIGS.length > 0) {

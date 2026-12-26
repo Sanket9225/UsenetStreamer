@@ -35,7 +35,7 @@ module.exports = function createManifestHandler(getConfig) {
 
     const description = isNative
       ? 'Native Usenet streaming for Stremio v5 (Windows) - NZB sources via direct Newznab indexers'
-      : 'Usenet-powered instant streams for Stremio via Prowlarr/NZBHydra and NZBDav';
+      : 'Usenet-powered instant streams for Stremio via Prowlarr/NZBHydra and Infinidysk';
 
     const catalogs = [];
     const resources = ['stream'];

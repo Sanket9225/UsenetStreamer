@@ -66,6 +66,8 @@ let manamiByAnilist = new Map();
 
 let initialized = false;
 let initPromise = null;
+let nextInitAttemptAt = 0;
+const INIT_RETRY_DELAY_MS = 60 * 1000;
 let lastLoadTimestamps = {};
 
 // --- Public API ---
@@ -317,8 +319,17 @@ function getSearchableTitles(titles, limit = 3) {
 
 async function ensureInitialized() {
   if (initialized) return;
-  if (initPromise) return initPromise;
-  initPromise = initialize();
+  if (!initPromise) {
+    // A download can take a minute to fail, so other requests don't start one
+    // right after. They go on without the database until the next try.
+    if (Date.now() < nextInitAttemptAt) throw new Error('[ANIME-DB] Not available yet, retrying soon');
+    initPromise = initialize()
+      .catch((error) => {
+        nextInitAttemptAt = Date.now() + INIT_RETRY_DELAY_MS;
+        throw error;
+      })
+      .finally(() => { initPromise = null; });
+  }
   return initPromise;
 }
 
@@ -345,7 +356,6 @@ async function initialize() {
   await loadManamiDb();
 
   initialized = true;
-  initPromise = null;
   console.log(`[ANIME-DB] Initialized in ${Date.now() - startTs}ms`, {
     fribbKitsu: fribbByKitsu.size,
     fribbMal: fribbByMal.size,
@@ -373,7 +383,9 @@ async function refreshDataFile(source) {
       timeout: 60000,
       headers: { 'Accept-Encoding': 'gzip, deflate' },
     });
-    await fsp.writeFile(source.file, response.data);
+    // Replaced in one step: a file cut off by a restart would count as fresh.
+    await fsp.writeFile(`${source.file}.tmp`, response.data);
+    await fsp.rename(`${source.file}.tmp`, source.file);
     lastLoadTimestamps[source.file] = Date.now();
     console.log(`[ANIME-DB] Downloaded ${path.basename(source.file)} (${(response.data.length / 1024 / 1024).toFixed(1)}MB)`);
   } catch (err) {

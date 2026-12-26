@@ -64,6 +64,15 @@ function clearStreamResponseCache(reason = 'manual') {
   streamCacheBytes = 0;
 }
 
+// Keys are the JSON that buildStreamCacheKey() makes.
+function clearStreamCacheForProfile(profileName) {
+  for (const [key, entry] of streamResponseCache) {
+    if (JSON.parse(key).profile !== profileName) continue;
+    streamResponseCache.delete(key);
+    streamCacheBytes -= entry.size;
+  }
+}
+
 function getStreamCacheEntry(cacheKey) {
   if (!cacheKey || STREAM_CACHE_MAX_ENTRIES <= 0) return null;
   cleanupStreamCache();
@@ -77,11 +86,16 @@ function getStreamCacheEntry(cacheKey) {
   return entry;
 }
 
-function setStreamCacheEntry(cacheKey, payload, meta = null) {
+/**
+ * @param {object} [options]
+ * @param {number|null} [options.expiresAt] - for results that came out of the cache:
+ *   writing them again does not make them any newer
+ */
+function setStreamCacheEntry(cacheKey, payload, meta = null, options = {}) {
   if (!cacheKey || STREAM_CACHE_MAX_ENTRIES <= 0) return;
   const size = estimateCacheEntrySize(payload, meta);
   if (size <= 0 || (STREAM_CACHE_MAX_BYTES > 0 && size > STREAM_CACHE_MAX_BYTES)) return;
-  const expiresAt = STREAM_CACHE_TTL_MS > 0 ? Date.now() + STREAM_CACHE_TTL_MS : null;
+  const expiresAt = options.expiresAt || (STREAM_CACHE_TTL_MS > 0 ? Date.now() + STREAM_CACHE_TTL_MS : null);
   const existing = streamResponseCache.get(cacheKey);
   if (existing) {
     streamCacheBytes -= existing.size;
@@ -124,6 +138,7 @@ function getStreamCacheStats() {
 module.exports = {
   cleanupStreamCache,
   clearStreamResponseCache,
+  clearStreamCacheForProfile,
   getStreamCacheEntry,
   setStreamCacheEntry,
   updateStreamCacheMeta,

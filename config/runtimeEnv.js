@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { refreshSecrets } = require('../src/utils/logRedactor');
 
 // Allow overriding the configuration directory at runtime via ENV.
 // If CONFIG_DIR is set (and not empty), we resolve it relative to CWD; otherwise we fall back to this module's directory.
@@ -15,6 +16,11 @@ const CONFIG_DIR = (() => {
 const RUNTIME_ENV_FILE = path.join(CONFIG_DIR, 'runtime-env.json');
 let cachedEnv = null;
 let appliedKeys = new Set();
+// Docker/.env values that a dashboard value replaced, to go back to when it is
+// cleared. Not for the indexer rows: the dashboard renumbers those, so an old
+// value could end up beside the fields of another indexer.
+const replacedValues = new Map();
+const INDEXER_ROW_KEY = /^NEWZNAB_.+_\d+$/;
 
 function ensureConfigDir() {
   if (!fs.existsSync(CONFIG_DIR)) {
@@ -63,16 +69,23 @@ function applyRuntimeEnv() {
   // Remove any keys we previously applied that are no longer present
   appliedKeys.forEach((key) => {
     if (!Object.prototype.hasOwnProperty.call(env, key)) {
-      delete process.env[key];
+      if (replacedValues.has(key)) process.env[key] = replacedValues.get(key);
+      else delete process.env[key];
+      replacedValues.delete(key);
     }
   });
   Object.entries(env).forEach(([key, value]) => {
+    if (!appliedKeys.has(key) && process.env[key] && !INDEXER_ROW_KEY.test(key)) {
+      replacedValues.set(key, process.env[key]);
+    }
     // Skip empty runtime-env values when a non-empty value already exists
     // (e.g. set via .env or Docker environment variable)
     if (value === '' && process.env[key] && process.env[key].trim() !== '') return;
     process.env[key] = value;
   });
   appliedKeys = new Set(Object.keys(env));
+  // New or changed credentials must be masked in the logs from now on.
+  refreshSecrets();
 }
 
 function updateRuntimeEnv(updates) {

@@ -84,7 +84,7 @@ const RESOLUTION_SYNONYMS = {
 };
 const LANGUAGE_SYNONYMS = {
   'en': 'english', 'eng': 'english', 'english': 'english',
-  'de': 'german', 'ger': 'german', 'deu': 'german', 'german': 'german',
+  'de': 'german', 'ger': 'german', 'deu': 'german', 'german': 'german', 'deutsch': 'german',
   'fr': 'french', 'fre': 'french', 'fra': 'french', 'french': 'french',
   'es': 'spanish', 'spa': 'spanish', 'spanish': 'spanish', 'esp': 'spanish',
   'it': 'italian', 'ita': 'italian', 'italian': 'italian',
@@ -99,7 +99,7 @@ const LANGUAGE_SYNONYMS = {
   'ar': 'arabic', 'ara': 'arabic', 'arabic': 'arabic',
   'hi': 'hindi', 'hin': 'hindi', 'hindi': 'hindi',
   'ta': 'tamil', 'tam': 'tamil', 'tamil': 'tamil',
-  'te': 'telugu', 'tel': 'telugu', 'telugu': 'telugu',
+  'te': 'telugu', 'tel': 'telugu', 'telugu': 'telugu', 'tegulu': 'telugu', // sic, Usenet Crawler
   'ml': 'malayalam', 'mal': 'malayalam', 'malayalam': 'malayalam',
   'kn': 'kannada', 'kan': 'kannada', 'kannada': 'kannada',
   'bn': 'bengali', 'ben': 'bengali', 'bengali': 'bengali',
@@ -319,9 +319,10 @@ function valueForCriterion(criterion, stream, context = {}) {
     case 'age': {
       // Returns the age in ms (older = larger value). With direction `desc`
       // (multiplier -1) older items sort first; with `asc`, newer first.
-      // Users flip via the direction toggle.
+      // Users flip via the direction toggle. NaN keeps streams without a date
+      // last in both directions.
       const ageMs = getStreamAgeMs(stream);
-      return ageMs ?? 0;
+      return ageMs ?? NaN;
     }
 
     case 'files': {

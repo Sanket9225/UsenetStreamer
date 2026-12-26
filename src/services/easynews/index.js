@@ -2,6 +2,7 @@ const axios = require('axios');
 const { parseTorrentTitle } = require('../../utils/lib/parse-torrent-title/index.js');
 const { stripTrailingSlashes, toBoolean } = require('../../utils/config');
 const { foldAccents } = require('../../utils/stringUtils');
+const { isReleaseOfDay } = require('../airDates');
 
 const EASYNEWS_BASE_URL = 'https://members.easynews.com';
 const DEFAULT_TIMEOUT_MS = 15000;
@@ -670,6 +671,7 @@ async function searchEasynews(options = {}) {
     episode,
     strictMode = false,
     specialTextOnly = false,
+    airDateSearch = null,
   } = options;
   let query = (rawQuery || '').trim();
   if (!query) {
@@ -677,6 +679,10 @@ async function searchEasynews(options = {}) {
   }
   if (!query) {
     return [];
+  }
+  if (airDateSearch) {
+    const items = filterAndMap(await fetchSearchResults(query), { minBytes: EASYNEWS_MIN_SIZE_BYTES });
+    return items.filter((item) => isReleaseOfDay(item.title, airDateSearch, { checkName: true })).map(buildResult);
   }
   const strict = strictMode && !specialTextOnly && !EASYNEWS_SAFE_TEXT_MODE;
   const strictPhrase = strict ? sanitizePhrase(query) : '';
