@@ -268,9 +268,9 @@ adminApiRouter.get('/config', (req, res) => {
   if (!values.TMDB_SEARCH_MODE) {
     values.TMDB_SEARCH_MODE = 'english_only';
   }
-  if (!values.DAILY_SHOWS_ENABLED) {
-    values.DAILY_SHOWS_ENABLED = 'true';
-  }
+  ['DAILY_SHOWS_ENABLED', 'NZB_INSTANT_FIRST'].forEach((key) => {
+    if (!values[key]) values[key] = 'true'; // on unless switched off
+  });
   // Populate derived sort order so dashboard reflects legacy NZB_SORT_MODE correctly
   if (!(values.NZB_SORT_ORDER || '').trim()) {
     values.NZB_SORT_ORDER = INDEXER_SORT_ORDER.join(',');
@@ -1290,6 +1290,7 @@ const ADMIN_CONFIG_KEYS = [
   'NZB_DEDUP_ENABLED',
   'NZB_DEDUP_MODE',
   'NZB_HIDE_BLOCKED_RESULTS',
+  'NZB_INSTANT_FIRST',
   'NZB_ALLOWED_RESOLUTIONS',
   'NZB_RESOLUTION_LIMIT_PER_QUALITY',
   'NZB_RELEASE_EXCLUSIONS',
@@ -3775,6 +3776,7 @@ async function streamHandler(req, res) {
     let triageLogSuppressed = false;
     const activePreferredLanguages = resolvedPreferredLanguages;
 
+    const streamRanks = new Map(); // stream → place in the user's sorting
     const instantStreams = [];
     const verifiedStreams = [];
     const regularStreams = [];
@@ -4143,7 +4145,7 @@ async function streamHandler(req, res) {
       const defaultNamePattern = '{addon.name} {stream.health::exists["{stream.health} "||""]}{stream.instant::istrue["⚡ "||""]}{stream.resolution::exists["{stream.resolution}"||""]}';
       const effectiveDefaultNamePattern = '{addon.name} {stream.health::exists["{stream.health} "||""]}{stream.instant::istrue["⚡ "||""]}{stream.resolution::exists["{stream.resolution}"||""]}';
       const effectiveNamePattern = buildPatternFromTokenList(profileEff ? profileEff.config.NZB_DISPLAY_NAME_PATTERN : NZB_DISPLAY_NAME_PATTERN, 'short', effectiveDefaultNamePattern);
-      const formattedName = formatStreamTitle(effectiveNamePattern, namingContext, effectiveDefaultNamePattern);
+      const formattedName = formatStreamTitle(effectiveNamePattern, namingContext, effectiveDefaultNamePattern).trim(); // a mark that is not there leaves its space
 
       // Build behavior hints based on streaming mode
       let behaviorHints;
@@ -4275,6 +4277,7 @@ async function streamHandler(req, res) {
         }
       }
 
+      streamRanks.set(stream, streamRanks.size);
       if (isInstant) {
         instantStreams.push(stream);
       } else if (triageStatus === 'verified') {
@@ -4296,6 +4299,14 @@ async function streamHandler(req, res) {
       }
     });
 
+    const hasVerifiedOrInstantStreams = verifiedStreams.length > 0 || instantStreams.length > 0;
+    if (!toBoolean(sortSource.NZB_INSTANT_FIRST, true)) {
+      // A file that is already in Infinidysk goes where the sorting puts it. It is known
+      // to play, so it belongs with the checked releases when there are any.
+      const group = verifiedStreams.length > 0 ? verifiedStreams : regularStreams;
+      group.push(...instantStreams.splice(0));
+      group.sort((a, b) => streamRanks.get(a) - streamRanks.get(b));
+    }
     const streams = instantStreams.concat(verifiedStreams, regularStreams);
 
     // Background triage: add Smart Play stream at top and start background health check
@@ -4304,7 +4315,6 @@ async function streamHandler(req, res) {
     //   1. A new background triage is about to start (shouldAttemptBackgroundTriage), OR
     //   2. Results are fully cached but we're in background triage mode and have verified/instant streams
     //      (the bg session or NZBDav history may still have ready NZBs to serve instantly)
-    const hasVerifiedOrInstantStreams = verifiedStreams.length > 0 || instantStreams.length > 0;
     const cachedSmartPlayEligible = !shouldAttemptBackgroundTriage
       && effTriageMode === 'background'
       && effTriageEnabled

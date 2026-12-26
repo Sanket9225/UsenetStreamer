@@ -56,3 +56,36 @@ test('Smart Play respects a low grab limit for the whole title', async (t) => {
   await until(() => /BG-TRIAGE\] Complete/.test(world.getLog()), 'the checks never finished');
   assert.strictEqual(world.indexer.grabs.length, 2);
 });
+
+test('files that are already in Infinidysk are at the top, unless this is switched off', async (t) => {
+  const world = await start(t, { NZB_SORT_ORDER: 'resolution,size', NZB_DISPLAY_NAME_PATTERN: 'instant, filename' });
+  const [best, second, ready, last] = [movie('ALPHA', '2160p'), movie('BRAVO', '2160p'), movie('CHARLIE'), movie('DELTA')];
+  world.indexer.releases = [best, second, ready, last].map((title, index) => ({ title, size: (9 - index) * 1e9 }));
+  world.infinidysk.addJob(ready, 'Movies');
+  const { values } = await world.admin('/config');
+  assert.strictEqual(values.NZB_INSTANT_FIRST, 'true');
+  const streams = await world.streams('movie', MOVIE);
+  assert.deepStrictEqual(titles(streams), [ready, best, second, last]);
+  assert.deepStrictEqual(streams.map(({ name }) => name), [`⚡ ${ready}`, best, second, last]);
+
+  // The list from before must not come back out of the cache.
+  assert.strictEqual((await world.admin('/config', { values: { ...values, NZB_INSTANT_FIRST: 'false' } })).code, 200);
+  assert.deepStrictEqual(titles(await world.streams('movie', MOVIE)), [best, second, ready, last]);
+
+  // A profile follows the default until it has its own setting.
+  const save = (overrides) => world.admin('/profiles', { name: 'tv', slug: 'tv', overrides });
+  assert.strictEqual((await world.admin('/profiles', { name: 'tv', overrides: {} })).code, 200);
+  assert.deepStrictEqual(titles(await world.streams('movie', MOVIE, 'tv')), [best, second, ready, last]);
+  assert.strictEqual((await save({ INSTANT_FIRST: 'true' })).code, 200);
+  assert.deepStrictEqual(titles(await world.streams('movie', MOVIE, 'tv')), [ready, best, second, last]);
+  assert.deepStrictEqual(titles(await world.streams('movie', MOVIE)), [best, second, ready, last]);
+});
+
+test('a file that is already in Infinidysk is sorted among the checked releases', async (t) => {
+  const world = await start(t, { NZB_STREAM_PROTECTION: 'health-check', NZB_INSTANT_FIRST: 'false' });
+  const [broken, good, ready, last] = ['ALPHA', 'BRAVO', 'CHARLIE', 'DELTA'].map((group) => movie(group));
+  world.indexer.releases = [broken, good, ready, last].map((title, index) => ({ title, size: (9 - index) * 1e9 }));
+  world.indexer.releases[0].files = [{ name: `${broken}.mkv`, missing: [1, 2, 3] }];
+  world.infinidysk.addJob(ready, 'Movies');
+  assert.deepStrictEqual(titles(await world.streams('movie', MOVIE)), [good, ready, last, broken]);
+});
