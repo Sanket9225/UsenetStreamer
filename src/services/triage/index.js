@@ -2286,7 +2286,7 @@ function decodeYencBuffer(bodyBuffer, maxBytes) {
 }
 
 const DEFAULT_NNTP_CONN_TIMEOUT_MS = 15000;
-const NNTP_LOGIN_TIMEOUT_MS = 5000;
+const NNTP_LOGIN_TIMEOUT_MS = 10000; // a slow login that works can take several seconds
 
 async function createNntpClient({ host, port = 119, user, pass, useTLS = false, connTimeout }) {
   if (!NNTP) throw new Error('NNTP client unavailable');
@@ -2551,6 +2551,7 @@ module.exports = {
   closeSharedNntpPool,
   evictStaleSharedNntpPool,
   // Exported for tests.
+  createNntpClient,
   inspectArchiveBuffer,
 };
 
