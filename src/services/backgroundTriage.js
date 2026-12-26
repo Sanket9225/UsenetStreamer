@@ -13,6 +13,7 @@ const autoAdvanceQueue = require('./autoAdvanceQueue');
 
 const TRIAGE_BATCH_DELAY_MS = 500;
 const DEFAULT_MAX_EVALUATE = 12;
+const SELECTION_PATIENCE_MS = 10000; // how long a replacement waits for the first health checks
 const MAX_CONSECUTIVE_FAILED_BATCHES = 3; // bail if N batches in a row produce 0 health checks
 
 // Session retention: keep the (light, post-triage) session records around for
@@ -50,6 +51,8 @@ const backgroundSessions = new Map();
  * @param {string} nzbdavOptions.category - NZBDav category (Movies/Tv)
  * @param {object} [nzbdavOptions.requestedEpisode] - Episode info for series
  * @param {function} [nzbdavOptions.onDecision] - Called for each triage decision: (downloadUrl, decision) => void
+ * @param {Map<string, number>} [nzbdavOptions.grabLimits] - Indexer token → how many of its NZBs this session may download
+ * @param {function} [nzbdavOptions.getIndexerKey] - (candidate) => indexer token
  * @returns {BackgroundTriageSession}
  */
 function start(contentKey, candidates, triageOptions, nzbdavOptions = {}) {
@@ -127,6 +130,10 @@ class BackgroundTriageSession {
     this.batchSize = nzbdavOptions.initialBatchSize || 6;
     this.maxEvaluate = nzbdavOptions.maxEvaluate || DEFAULT_MAX_EVALUATE;
 
+    // Shared by all batches, so that a title never costs an indexer more grabs.
+    this.grabLimits = nzbdavOptions.grabLimits || new Map();
+    this.grabs = new Map(); // indexer token → NZBs taken from it so far
+
     // Triage results
     this.decisions = new Map(); // downloadUrl → decision
     this.verifiedUrls = [];     // Ordered list of verified download URLs
@@ -169,8 +176,8 @@ class BackgroundTriageSession {
    * Wait for the first ready-to-play NZB. Delegates to the auto-advance queue.
    * If no auto-advance session yet (triage still running), waits for one to be created.
    *
-   * In top-ranked mode, waits for triage to complete before activating the pipeline
-   * so we can prioritize the highest-ranked verified NZB by original sort order.
+   * In top-ranked mode, waits for triage to complete before activating the pipeline,
+   * which then starts with the highest-ranked verified NZB.
    */
   async waitForReady(timeoutMs = 240000) {
     const deadline = Date.now() + timeoutMs;
@@ -205,13 +212,6 @@ class BackgroundTriageSession {
       while (!this.selectionReady && !this.closed && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
-      if (this.verifiedUrls.length > 0 && !this.autoAdvanceSession.activated) {
-        const bestCandidate = this.getBestVerified();
-        if (bestCandidate) {
-          this.autoAdvanceSession.prioritizeCandidate(bestCandidate.downloadUrl);
-          console.log(`[BG-TRIAGE] Top-ranked mode — prioritized: ${bestCandidate.title}`);
-        }
-      }
     }
 
     const remaining = deadline - Date.now();
@@ -222,6 +222,28 @@ class BackgroundTriageSession {
     // `return await` (not bare return) so the in-use counter stays held until
     // the delegated wait actually resolves/rejects.
     return await this.autoAdvanceSession.waitForReady(remaining);
+    } finally {
+      this.activeWaiters -= 1;
+    }
+  }
+
+  /**
+   * A release the user picked does not play: wait for the closest healthy one in
+   * the list. See AutoAdvanceSession.waitForReplacement.
+   */
+  async waitForReplacement(failedUrl, timeoutMs = 60000) {
+    const start = Date.now();
+    this.activeWaiters += 1;
+    try {
+      // Small releases pass the health check first, so give the others a moment.
+      const isWaiting = () => {
+        if (this.closed || this.triageComplete || Date.now() - start > timeoutMs) return false;
+        return !this.autoAdvanceSession || (!this.selectionReady && Date.now() - start < SELECTION_PATIENCE_MS);
+      };
+      while (isWaiting()) await new Promise((resolve) => setTimeout(resolve, 300));
+      if (!this.autoAdvanceSession) throw new Error('No other NZB passed the health check');
+      const remainingMs = Math.max(0, timeoutMs - (Date.now() - start));
+      return await this.autoAdvanceSession.waitForReplacement(failedUrl, this._getRank(failedUrl), remainingMs);
     } finally {
       this.activeWaiters -= 1;
     }
@@ -392,6 +414,13 @@ class BackgroundTriageSession {
     if (this.autoAdvanceSession) {
       this.autoAdvanceSession.markFailed(downloadUrl);
     }
+  }
+
+  /**
+   * The mount of a release that was ready is gone. See AutoAdvanceSession.markGone.
+   */
+  markGone(downloadUrl) {
+    this.autoAdvanceSession?.markGone(downloadUrl);
   }
 
   /**
@@ -602,7 +631,6 @@ class BackgroundTriageSession {
           } else {
             // Verified wins (or no mounted candidate) — prefetch it.
             if (smartPlayMode === 'top-ranked') {
-              this.autoAdvanceSession.prioritizeCandidate(bestVerified.downloadUrl);
               console.log(`[BG-TRIAGE] Top-ranked prefetch: mounted-rank=${mountedRank === Infinity ? 'none' : mountedRank}, verified-rank=${verifiedRank}, activating verified: ${bestVerified.title}`);
             }
             console.log(`[BG-TRIAGE] Activating auto-advance session to pre-queue verified NZB for ${this.contentKey}`);
@@ -635,6 +663,7 @@ class BackgroundTriageSession {
       }
       // Skip if already in this batch
       if (batchUrls.has(candidate.downloadUrl)) continue;
+      if (!this._takeGrab(candidate)) continue;
 
       batch.push(candidate);
       batchUrls.add(candidate.downloadUrl);
@@ -658,6 +687,17 @@ class BackgroundTriageSession {
     return batch;
   }
 
+  // Counts an NZB against the grab limit of its indexer. False: the limit is reached.
+  _takeGrab(candidate) {
+    const indexer = this.nzbdavOptions.getIndexerKey?.(candidate);
+    const limit = this.grabLimits.get(indexer);
+    if (!limit) return true;
+    const taken = this.grabs.get(indexer) || 0;
+    if (taken >= limit) return false;
+    this.grabs.set(indexer, taken + 1);
+    return true;
+  }
+
   /**
    * Add a newly-verified NZB to the auto-advance queue.
    * Creates the auto-advance session on first verified NZB (with empty initial list),
@@ -673,7 +713,9 @@ class BackgroundTriageSession {
       title: candidate.title,
       category: this.nzbdavOptions.category,
       size: candidate.size,
+      indexerId: candidate.indexerId || null,
       triageStatus: 'verified',
+      rank: this._getRank(candidate.downloadUrl),
     };
 
     if (!this.autoAdvanceSession) {
@@ -712,6 +754,15 @@ class BackgroundTriageSession {
   }
 }
 
+// A profile's sessions have its name at the end of their key.
+function closeProfileSessions(profileName) {
+  for (const [key, session] of backgroundSessions) {
+    if (!key.endsWith(`:${profileName}`)) continue;
+    session.close();
+    backgroundSessions.delete(key);
+  }
+}
+
 function closeAllSessions(reason = 'manual') {
   if (backgroundSessions.size > 0) {
     console.log(`[BG-TRIAGE] Closing all ${backgroundSessions.size} sessions (${reason})`);
@@ -727,6 +778,7 @@ module.exports = {
   getSession,
   closeSession,
   closeAllSessions,
+  closeProfileSessions,
   pruneSessions,
   BackgroundTriageSession,
 };

@@ -294,8 +294,11 @@ function buildLanguagePattern(token) {
  * @param {string} title
  * @returns {import('../../utils/helpers').AnnotatedMetadata}
  */
+// Longer than any real release name.
+const MAX_TITLE_LENGTH = 300;
+
 function parseReleaseMetadata(title) {
-  const rawTitle = typeof title === 'string' ? title : '';
+  const rawTitle = typeof title === 'string' ? title.slice(0, MAX_TITLE_LENGTH) : '';
 
   /** @type {ParsedResult} */
   const parsed = (() => {
@@ -311,8 +314,8 @@ function parseReleaseMetadata(title) {
   const qualityScore = QUALITY_SCORE_MAP[String(resolution || '').toLowerCase()] || 0;
   const parsedTitle = parsed.title || null;
   const parsedYear = parsed.year ? parseInt(parsed.year, 10) || null : null;
-  const parsedSeason = Array.isArray(parsed.seasons) ? parsed.seasons[0] || null : null;
-  const parsedEpisode = Array.isArray(parsed.episodes) ? parsed.episodes[0] || null : null;
+  const parsedSeason = Array.isArray(parsed.seasons) ? parsed.seasons[0] ?? null : null;
+  const parsedEpisode = Array.isArray(parsed.episodes) ? parsed.episodes[0] ?? null : null;
   let parsedTitleDisplay = parsedTitle;
   if (parsedTitle) {
     if (Number.isFinite(parsedSeason) && Number.isFinite(parsedEpisode)) {
@@ -382,7 +385,10 @@ function parseReleaseMetadata(title) {
     group: parsed.group || null,
     season: parsedSeason,
     episode: parsedEpisode,
+    seasonCount: Array.isArray(parsed.seasons) ? parsed.seasons.length : 0,
+    episodeCount: Array.isArray(parsed.episodes) ? parsed.episodes.length : 0,
     year: parsedYear,
+    airDate: parsed.date || null, // YYYY-MM-DD, for releases named by day
     complete: parsed.complete || false,
     proper: parsed.proper || false,
     repack: parsed.repack || false,

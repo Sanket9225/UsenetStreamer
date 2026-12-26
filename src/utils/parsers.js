@@ -1,6 +1,7 @@
 // Parsing utilities for releases, episodes, and titles
 const path = require('path');
 const { VIDEO_EXTENSIONS } = require('../config/constants');
+const { parseTorrentTitle } = require('./lib/parse-torrent-title/index.js');
 
 const posixPath = path.posix;
 
@@ -25,23 +26,21 @@ function normalizeReleaseTitle(title) {
 function parseRequestedEpisode(type, id, query = {}) {
   if (type !== 'series') return null;
 
-  const rawId = String(id || '');
-  const parts = rawId.split(':');
+  // The links we hand out carry the episode that was searched for. The ID can
+  // say something else: kitsu:123:5 is not season 123.
+  if (query.season && query.episode) {
+    const season = Number(query.season);
+    const episode = Number(query.episode);
+    if (Number.isFinite(season) && Number.isFinite(episode)) return { season, episode };
+  }
 
   // Use the last two segments as season and episode (handles tmdb:<id>:S:E).
+  const parts = String(id || '').split(':');
   if (parts.length >= 2) {
     const season = Number(parts[parts.length - 2]);
     const episode = Number(parts[parts.length - 1]);
     if (Number.isFinite(season) && Number.isFinite(episode)) {
       return { season, episode };
-    }
-  }
-
-  if (query.season !== undefined && query.episode !== undefined) {
-    const s = Number(query.season);
-    const e = Number(query.episode);
-    if (Number.isFinite(s) && Number.isFinite(e)) {
-      return { season: s, episode: e };
     }
   }
 
@@ -54,19 +53,72 @@ function isVideoFileName(fileName = '') {
   return VIDEO_EXTENSIONS.has(ext);
 }
 
-function fileMatchesEpisode(fileName, requestedEpisode) {
-  if (!requestedEpisode || !Number.isFinite(requestedEpisode.season) || !Number.isFinite(requestedEpisode.episode)) {
-    return true;
-  }
-  if (!fileName) return false;
-  const lower = fileName.toLowerCase();
-  const s = requestedEpisode.season;
-  const e = requestedEpisode.episode;
-  const patterns = [
-    `s${String(s).padStart(2, '0')}e${String(e).padStart(2, '0')}`,
-    `${s}x${String(e).padStart(2, '0')}`,
-  ];
-  return patterns.some((pattern) => lower.includes(pattern));
+// The parser reads one range. This finds the episode in S01E03.S01E04 as well.
+function namesEpisode(name, { season, episode }) {
+  return new RegExp(`s0*${season}[ ._-]*e0*${episode}(?!\\d)|(?<!\\d)0*${season}x0*${episode}(?!\\d)`, 'i').test(name);
+}
+
+/**
+ * What a release or file name says about an episode.
+ * @returns {{matches: boolean, seasons: number[], episodes: number[]}}
+ *   The numbers in the name; empty when it has none.
+ */
+function readEpisode(name, requestedEpisode) {
+  const { season, episode } = requestedEpisode;
+  let parsed = {};
+  try {
+    parsed = parseTorrentTitle(String(name || '')) || {};
+  } catch { /* a name nobody can read has no numbers */ }
+  const { seasons = [], episodes = [] } = parsed;
+  return {
+    seasons,
+    episodes,
+    matches: namesEpisode(name, requestedEpisode) || (seasons.includes(season) && episodes.includes(episode)),
+  };
+}
+
+/**
+ * True when a release says it holds another episode of the requested season.
+ * Season packs, and names that count in another way, are not judged.
+ */
+function isOtherEpisode(title, requestedEpisode) {
+  if (!Number.isFinite(requestedEpisode?.season) || !Number.isFinite(requestedEpisode?.episode)) return false;
+  if (namesEpisode(title, requestedEpisode)) return false; // most of them, without a full parse
+  const { matches, seasons, episodes } = readEpisode(title, requestedEpisode);
+  return !matches && episodes.length > 0 && seasons.length === 1 && seasons[0] === requestedEpisode.season;
+}
+
+/**
+ * Picks the video to play: the requested episode, or the largest file when the
+ * names do not tell the episodes apart.
+ * @param {{name: string, size: number}[]} files
+ * @returns {object|null} null when every file is another episode
+ */
+function pickEpisodeFile(files, requestedEpisode) {
+  const largest = (list) => list.reduce((best, file) => (!best || file.size > best.size ? file : best), null);
+  if (!Number.isFinite(requestedEpisode?.season) || !Number.isFinite(requestedEpisode?.episode)) return largest(files);
+
+  const { season, episode } = requestedEpisode;
+  const matching = [];
+  const unclear = [];
+  const others = new Map(); // numbers in the name → files
+  files.forEach((file) => {
+    const { matches, seasons, episodes } = readEpisode(file.name, requestedEpisode);
+    // "Show - 05" counts from the first season on, so it only tells for that one.
+    const isClear = episodes.length > 0 && (seasons.length > 0 || season === 1);
+    if (matches || (isClear && seasons.length === 0 && episodes.includes(episode))) {
+      matching.push(file);
+    } else if (!isClear) {
+      unclear.push(file);
+    } else {
+      const key = `${seasons}|${episodes}`;
+      others.set(key, [...(others.get(key) || []), file]);
+    }
+  });
+  if (matching.length > 0) return largest(matching);
+  if (unclear.length > 0) return largest(unclear);
+  // One episode, numbered in another way than the request.
+  return others.size === 1 ? largest([...others.values()][0]) : null;
 }
 
 function normalizeNzbdavPath(pathValue) {
@@ -196,7 +248,8 @@ module.exports = {
   normalizeReleaseTitle,
   parseRequestedEpisode,
   isVideoFileName,
-  fileMatchesEpisode,
+  isOtherEpisode,
+  pickEpisodeFile,
   normalizeNzbdavPath,
   inferMimeType,
   normalizeIndexerToken,

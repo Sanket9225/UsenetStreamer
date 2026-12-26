@@ -2,7 +2,22 @@
 
 All notable changes in this fork are documented here.
 
-This fork keeps the upstream `1.8.4` baseline and uses `1.8.4-ua.X` to distinguish fork-specific changes.
+This fork tracks upstream releases and uses the `-ua` suffix for fork-specific releases.
+
+## [1.9.0-ua] - 2026-12-26
+
+### Changed
+
+- Synced the fork with upstream `1.9.0` while retaining the fork's User-Agent overrides, Newznab support, and GHCR publishing workflow.
+- Updated package and runtime version metadata to `1.9.0-ua`.
+- Updated the built-in User-Agent defaults to match upstream `1.9.0`.
+
+### Compatibility
+
+- Existing configuration and User-Agent overrides remain supported.
+- Axios is updated to `1.22.0` as in upstream `1.9.0`.
+
+---
 
 ## [1.8.4-ua.3] - 2026-10-01
 

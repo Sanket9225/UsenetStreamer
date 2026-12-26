@@ -25,13 +25,16 @@
     .profile-edit-row { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; margin: 0; }
     .profile-edit-row #profileNameInput { flex: 1 1 220px; min-width: 160px; }
     .profile-inherit { opacity: 0.45; }
-    .profile-override-label { font-size: 0.82rem; font-weight: 500; margin-left: auto; display: inline-flex; gap: 0.4rem; align-items: center; cursor: pointer; color: var(--text-secondary); }
+    .profile-override-label { font-size: 0.82rem; font-weight: 500; display: inline-flex; gap: 0.4rem; align-items: center; cursor: pointer; color: var(--text-secondary); }
     /* Guidance (not an error) — amber so it stands out from plain hints. */
     #profileMultiInstallWarning, #profileMultiInstallWarning strong { color: var(--warning); }
     .group > h3 { display: flex; align-items: center; gap: 0.5rem; }
     /* In profile mode, shared (non-per-profile) sections are force-hidden regardless of
        what the rich builders do to their .hidden class. */
-    #configForm.profile-mode .group:not([data-profile-section]) { display: none !important; }
+    #configForm.profile-mode .group:not([data-profile-section]),
+    #configForm.profile-mode .group-label { display: none !important; }
+    /* The default profile searches every indexer that is switched on. */
+    #configForm:not(.profile-mode) .profile-only { display: none !important; }
     /* Shared fields that live inside a per-profile section (e.g. Base URL / Stream Token
        in "Addon Name") stay global — hide them while editing a profile. */
     #configForm.profile-mode .profile-foreign-field { display: none !important; }
@@ -43,14 +46,15 @@
   <main class="container">
     <header>
       <h1>UsenetStreamer Control Panel</h1>
-      <p class="subtitle">Configure addon credentials, NNTP triage settings, and grab the manifest URL without editing environment files by hand.</p>
+      <p class="subtitle">Choose where to search, how to play and what Stremio shows, then install the addon.</p>
       <span class="version-badge hidden" id="addonVersionBadge"></span>
       <a href="help.html" style="align-self:center; display:inline-flex; align-items:center; gap:0.4rem; color:var(--accent); text-decoration:none; font-size:0.88rem; font-weight:600; opacity:0.8; transition:opacity 0.15s;" onmouseover="this.style.opacity='1'" onmouseout="this.style.opacity='0.8'">? Help &amp; Reference</a>
     </header>
 
-    <section class="card">
+    <section class="card" id="authSection">
       <h2>Authentication</h2>
-  <p class="hint">Enter your admin token (<code>ADDON_SHARED_SECRET</code>) to access the dashboard.</p>
+      <p class="hint">Enter your admin token (<code>ADDON_SHARED_SECRET</code>) to access the dashboard. This is the value you set in your Docker/environment config — it cannot be changed here.</p>
+      <p class="warning">Treat this token like a password. If someone has both the token and the public addon URL, they can open the admin panel and modify your settings. Passwords and API keys are never visible - they are write-only.</p>
       <div class="field-row">
         <label for="tokenInput">Admin Token</label>
         <input id="tokenInput" type="password" autocomplete="off" />
@@ -59,24 +63,34 @@
       <p id="authError" class="error hidden"></p>
     </section>
 
+    <div class="signed-in-bar hidden" id="signedInBar">
+      <span>Signed in on this device</span>
+      <button type="button" class="dismiss-btn" id="signOut">Sign out</button>
+    </div>
+
     <section class="card hidden" id="configSection">
+      <div class="info-box hidden" id="tokenWarning"></div>
+      <div class="info-box hidden" id="migrationNotice">
+        <strong>Upgrading from a version before v1.7.6?</strong> The stream token is now separate from the admin token. Your manifest URL has changed — you may need to reinstall the addon in Stremio using the new URL shown after saving.
+        <button type="button" class="dismiss-btn" id="dismissMigrationNotice">Dismiss</button>
+      </div>
       <div class="profile-switcher" id="profileSwitcherBar">
         <div class="profile-tabs" id="profileTabs"></div>
         <div class="profile-edit-row hidden" id="profileEditRow">
           <input id="profileNameInput" type="text" placeholder="Profile name" maxlength="64" />
           <button type="button" id="deleteProfileBtn" class="secondary">Delete</button>
         </div>
-        <p class="hint" id="profileHint">Profiles share all credentials, indexers, NZBDav and NNTP settings. They only override sorting/filtering, naming, stream protection, streaming mode, catalog, and addon name. Each profile installs as its own Stremio addon at <code>/&lt;token&gt;/&lt;profile&gt;/manifest.json</code>.</p>
+        <p class="hint" id="profileHint">Profiles share all credentials, Infinidysk and NNTP settings. They only override which indexers to search, sorting/filtering, naming, stream protection, streaming mode, catalog, and addon name. Each profile installs as its own Stremio addon at <code>/&lt;token&gt;/&lt;profile&gt;/manifest.json</code>.</p>
         <p class="hint hidden" id="profileMultiInstallWarning">⚠️ <strong>Install only one profile per Stremio account.</strong> Stremio queries every installed addon on each title, so adding two profiles to the same account runs this addon twice per request — duplicating searches and triage, and slowing results. Use different profiles on different Stremio accounts or devices.</p>
         <p class="hint hidden" id="profileInstallHint"></p>
       </div>
       <form id="configForm" novalidate>
-        <section class="group streaming-mode-section" data-profile-section="Streaming Mode">
+        <section data-status="mode" class="group streaming-mode-section" data-profile-section="Streaming Mode">
           <h3>Streaming Mode</h3>
           <div class="field-grid">
             <label class="wide-field streaming-mode-field">
               <select name="STREAMING_MODE" id="streamingModeSelect">
-                <option value="nzbdav">NZBDav Mode (All Platforms)</option>
+                <option value="nzbdav">Infinidysk Mode (All Platforms)</option>
                 <option value="native">Stremio Native Mode (Stremio v5: desktop, Android TV &amp; mobile)</option>
               </select>
               <span class="field-hint" id="streamingModeHint">Applies on save — no restart needed. Switching mode changes the addon ID, so you may need to re-add the addon in Stremio.</span>
@@ -84,7 +98,7 @@
           </div>
           <div id="nativeModeNotice" class="info-box hidden">
             <strong>⚡ Stremio Native Mode</strong>
-            <p>Streams NZBs directly using your NNTP provider credentials. No NZBDav required. Requires Stremio v5 (desktop, Android TV, and Android mobile).</p>
+            <p>Streams NZBs directly using your NNTP provider credentials. No Infinidysk required. Requires Stremio v5 (desktop, Android TV, and Android mobile).</p>
             <p>💡 <b>Recommended:</b> set Stream Protection (below) to “Upfront Health Check”. Native mode plays NZBs directly, so a dead or incomplete NZB just fails in the player — an upfront health check verifies each stream before it's shown.</p>
             <!-- HTTP-only constraints: shown when ADDON_BASE_URL is not HTTPS. On
                  HTTP the addon must hand Stremio the indexer's direct link, so the
@@ -98,11 +112,12 @@
           </div>
         </section>
 
-        <section class="group" id="indexerManagerGroup">
+        <p class="group-label">Where to search</p>
+        <section data-status="manager" class="group" id="indexerManagerGroup">
           <h3>Indexer Manager</h3>
           <div class="field-grid">
             <label>Manager Type
-              <select name="INDEXER_MANAGER">
+              <select name="INDEXER_MANAGER" data-default="none">
                 <option value="none" selected>Direct Newznab (Recommended)</option>
                 <option value="prowlarr">Prowlarr</option>
                 <option value="nzbhydra">NZBHydra</option>
@@ -143,9 +158,9 @@
           </div>
         </section>
 
-        <section class="group" id="newznabGroup">
+        <section data-status="newznab" class="group" id="newznabGroup">
           <h3>Direct Newznab Indexers</h3>
-          <p class="hint">Add one or more direct Newznab endpoints. Enable them to search alongside your manager (or run manager-free), test each row, and reorder to control priority.</p>
+          <p class="hint">Add one or more direct Newznab endpoints. Enable them to search alongside your manager (or run manager-free), and test each row.</p>
           <div class="newznab-preset-bar">
             <label>Preset
               <select id="newznabPreset"></select>
@@ -171,7 +186,7 @@
           <div id="newznab-test-search" class="hidden">
             <div class="field-grid">
               <label>Test Search Type
-                <select name="NEWZNAB_TEST_TYPE">
+                <select name="NEWZNAB_TEST_TYPE" data-default="search">
                   <option value="search">General</option>
                   <option value="movie">Movie</option>
                   <option value="tvsearch">TV</option>
@@ -189,7 +204,7 @@
           </div>
         </section>
 
-        <section class="group">
+        <section data-status="easynews" class="group">
           <h3>Built-in Easynews Indexer</h3>
           <p class="hint">Provide your Easynews credentials to let the addon search Easynews directly (no external bridge required). Only the username and password are needed.</p>
           <p class="warning hidden" id="easynewsHttpsWarning">Stremio Native mode: Easynews results only play if your addon is served over HTTPS (Stremio refuses plain HTTP URLs).</p>
@@ -207,7 +222,8 @@
             </label>
             <label class="checkbox">
               <input name="EASYNEWS_TREAT_AS_INDEXER" type="checkbox" />
-              <span>Enable Health Checks for Easynews (often slows your initial search results, as Easynews downloads are slower)</span>
+              <span>Enable Health Checks for Easynews</span>
+              <span class="field-hint">Often slows your initial search results, as Easynews downloads are slower.</span>
             </label>
           </div>
           <div class="inline-actions">
@@ -234,20 +250,28 @@
             <label>Search User-Agent
               <input name="USER_AGENT_SEARCH" type="text" maxlength="512"
                      autocomplete="off" autocapitalize="off" spellcheck="false"
-                     placeholder="Prowlarr/2.6.5.5623 (ubuntu 24.04)" />
+                     placeholder="Prowlarr/3.2.1.5871 (ubuntu 24.04)" />
               <span class="field-hint">Sent when querying indexers / managers (Prowlarr, NZBHydra, direct Newznab). Leave blank to use the default search UA.</span>
             </label>
             <label>Download User-Agent
               <input name="USER_AGENT_DOWNLOAD" type="text" maxlength="512"
                      autocomplete="off" autocapitalize="off" spellcheck="false"
-                     placeholder="SABnzbd/5.1.3" />
-              <span class="field-hint">Sent when fetching NZB files (health checks, NZBDav uploads). Leave blank to use the default download UA.</span>
+                     placeholder="SABnzbd/5.2.0" />
+              <span class="field-hint">Sent when fetching NZB files (health checks, Infinidysk uploads). Leave blank to use the default download UA.</span>
             </label>
           </div>
         </section>
         <!-- ================= End User-Agent Overrides ================= -->
 
-        <section class="group" data-profile-section="Sorting &amp; Filters">
+        <section data-status="sources" class="group profile-only" data-profile-section="Indexers">
+          <h3>Indexers</h3>
+          <p class="hint">Choose where this profile searches, for example only your Spanish indexer. The others are not asked, which also saves their daily requests. With nothing ticked, all of them are searched.</p>
+          <input type="hidden" name="NZB_SEARCH_SOURCES" />
+          <div class="language-checkbox-grid" id="searchSourceOptions"></div>
+        </section>
+
+        <p class="group-label">What you see</p>
+        <section data-status="sorting" class="group" data-profile-section="Sorting &amp; Filters">
           <h3>Result Sorting &amp; Filters</h3>
           <div class="field-grid">
             <div class="sort-order-builder wide-field" data-sort-order-builder="global">
@@ -454,10 +478,8 @@
             </label>
             <label class="checkbox">
               <input name="NZB_HIDE_BLOCKED_RESULTS" type="checkbox" />
-              <span>
-                Hide blocked NZBs
-                <span class="field-hint">Blocked releases already show a red 🚫 tag; enable this to remove them entirely from manifests.</span>
-              </span>
+              <span>Hide blocked NZBs</span>
+              <span class="field-hint">Blocked releases already show a red 🚫 tag; enable this to remove them from the list entirely.</span>
             </label>
           </div>
           <div class="quality-filter">
@@ -670,7 +692,7 @@
           </details>
         </section>
 
-        <section class="group" data-profile-section="Stream Naming">
+        <section data-status="naming" class="group" data-profile-section="Stream Naming">
           <h3>Stream Naming</h3>
           <p class="hint">Customize how streams appear in Stremio. Leave blank to use the default. Easiest way: enter a comma-separated list of fields.</p>
           <div class="field-grid">
@@ -740,17 +762,19 @@ health'></textarea>
           </div>
         </section>
 
-        <section class="group" id="nzbdavGroup">
-          <h3>NZBDav Connection</h3>
+        <p class="group-label">Playback</p>
+        <section data-status="infinidysk" class="group" id="nzbdavGroup">
+          <h3>Infinidysk Connection</h3>
+          <p class="hint"><a href="https://github.com/infinidysk/infinidysk" target="_blank" rel="noopener noreferrer">Infinidysk</a> is the successor of NZBDav. Still on NZBDav? It keeps working with these same settings, but it is outdated: see <a href="https://www.infinidysk.com/v2/upgrade/" target="_blank" rel="noopener noreferrer">how to upgrade</a>.</p>
           <div class="field-grid">
-            <label>NZBDav URL
-              <input name="NZBDAV_URL" type="url" placeholder="http://your-lan-ip:3000 or http://nzbdav:3000" />
+            <label>Infinidysk URL
+              <input name="NZBDAV_URL" type="url" placeholder="http://your-lan-ip:3000 or http://infinidysk:3000" />
             </label>
-            <label>NZBDav API Key
+            <label>Infinidysk API Key
               <input name="NZBDAV_API_KEY" type="password" autocomplete="new-password" />
             </label>
             <label>WebDAV URL
-              <input name="NZBDAV_WEBDAV_URL" type="url" placeholder="http://your-lan-ip:3000 or http://nzbdav:3000" />
+              <input name="NZBDAV_WEBDAV_URL" type="url" placeholder="http://your-lan-ip:3000 or http://infinidysk:3000" />
             </label>
             <label>WebDAV User
               <input name="NZBDAV_WEBDAV_USER" type="text" />
@@ -774,9 +798,9 @@ health'></textarea>
           </div>
         </section>
 
-        <section class="group" id="stremioCatalogGroup" data-profile-section="Stremio Catalog">
+        <section data-status="catalog" class="group" id="stremioCatalogGroup" data-profile-section="Stremio Catalog">
           <h3>Stremio Catalog</h3>
-          <p class="hint">Adds a "Completed NZBs" catalog inside Stremio so you can browse and replay items already downloaded to NZBDav. Titles and posters are enriched via TMDb when configured.</p>
+          <p class="hint">Adds a "Completed NZBs" catalog inside Stremio so you can browse and replay items already downloaded to Infinidysk. Titles and posters are enriched via TMDb when configured.</p>
           <div class="field-grid">
             <label>Completed Catalog Items
               <input name="NZBDAV_HISTORY_CATALOG_LIMIT" type="number" min="0" max="200" placeholder="100" />
@@ -785,7 +809,7 @@ health'></textarea>
           </div>
         </section>
 
-        <section class="group" id="streamProtectionGroup" data-profile-section="Stream Protection">
+        <section data-status="protection" class="group" id="streamProtectionGroup" data-profile-section="Stream Protection">
           <h3>Stream Protection</h3>
           <div class="field-grid">
             <label class="wide-field">Protection Mode (how do you want the addon to handle missing articles?)
@@ -797,13 +821,14 @@ health'></textarea>
                 <option value="smart-play-only">Background Health Check + Smart Play</option>
                 <option value="smart-play">Background Health Check + Smart Play + Auto-Advance (recommended for standalone)</option>
               </select>
+              <span class="field-hint" id="protectionModeText"></span>
             </label>
             <p class="notice hidden wide-field" id="protectionNntpNote">⚠ This mode runs health checks, which need your Usenet/NNTP provider login — fill in the “NNTP Health Check Credentials” section below, or health checks can't run.</p>
             <!-- Auto-Advance Backup Strategy hidden for now — defaulting to on-demand (slower failover)
             <label id="autoAdvanceStrategyLabel">Auto-Advance Backup Strategy
               <select name="NZB_AUTO_ADVANCE_STRATEGY" id="autoAdvanceStrategySelect">
                 <option value="on-demand">Slower failover — next NZB queued only when current one fails</option>
-                <option value="prequeue">Faster failover — keeps 1 backup pre-processed in NZBDav</option>
+                <option value="prequeue">Faster failover — keeps 1 backup pre-processed in Infinidysk</option>
               </select>
             </label>
             -->
@@ -812,89 +837,92 @@ health'></textarea>
               <span>Pre-cache top NZB after search</span>
             </label>
             <label id="smartPlayModeLabel" class="hidden">Smart Play picks
-              <select name="NZB_SMART_PLAY_MODE" id="smartPlayModeSelect">
+              <select name="NZB_SMART_PLAY_MODE" id="smartPlayModeSelect" data-default="fastest">
                 <option value="fastest">Fastest verified NZB</option>
                 <option value="top-ranked">Top-ranked verified NZB</option>
               </select>
             </label>
           </div>
 
-          <div class="protection-info-table">
-            <h4 class="compact">Protection Modes</h4>
-            <table class="info-table">
-              <thead>
-                <tr>
-                  <th>Mode</th>
-                  <th>How it works</th>
-                  <th>Speed</th>
-                  <th>Trade-offs</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>No Protection</strong></td>
-                  <td>Plays the stream you click directly. If the NZB has missing articles, NZBDav shows a failure video.</td>
-                  <td>⚡ Instant</td>
-                  <td>No safety net — broken NZBs show a failure screen. Stream links stay valid as long as the file exists in NZBDav.</td>
-                </tr>
-                <tr>
-                  <td><strong>Auto-Advance Only</strong></td>
-                  <td>If the stream you click fails in NZBDav, the addon automatically advances to and plays the next available NZB. No health badges are shown.</td>
-                  <td>⚡ Instant start, slow failover</td>
-                  <td>If the one you click fails, the addon plays the very next result per your sorting. Auto-advance can take 5–30s while NZBDav processes the next NZB, depending on file size. Not suitable for large files. Sessions expire when you save config changes.</td>
-                </tr>
-                <tr>
-                  <td><strong>Upfront Health Check</strong></td>
-                  <td>Spends 5–10 seconds verifying NZBs before returning results. Streams show ✅ (verified), ⚠️ (unverified), or 🚫 (blocked) badges — you play exactly what you see.</td>
-                  <td>🕐 5–10s before results, depending on your indexer speeds</td>
-                  <td>Slower initial load. You always know what's healthy before clicking. Stream links stay valid as long as the file exists in NZBDav.</td>
-                </tr>
-                <tr>
-                  <td><strong>Upfront Health Check + Auto-Advance</strong></td>
-                  <td>Same upfront health check with badges. In the rare case a verified NZB still fails in NZBDav, the addon automatically advances to the next healthy stream.</td>
-                  <td>🕐 5–10s before results, depending on your indexer speeds</td>
-                  <td>Best of both — badges for visibility, auto-advance for safety. Slightly slower initial load.</td>
-                </tr>
-                <tr>
-                  <td><strong>BG Health Check + Smart Play</strong></td>
-                  <td>Health checks run in the background while results load instantly. The "🎯 Smart Play" stream at the top picks the first verified NZB. Normal streams play exactly what you click — no auto-advance, no surprises. If a normal stream fails, you see the failure screen. Badges populate instantly on subsequent requests from cache. Stream links stay valid as long as the file exists in NZBDav.</td>
-                  <td>⚡ Instant results, fastest playback start time</td>
-                  <td>You always play what you click. Use this if you are picky about what you play. Only Smart Play itself has built-in auto-advance to the next verified NZB.</td>
-                </tr>
-                <tr>
-                  <td><strong>BG Health Check + Smart Play + Auto-Advance</strong></td>
-                  <td>Same as above, plus auto-advance on all streams. If any stream you click fails in NZBDav, the addon automatically advances to the next available NZB. Smart Play also has its own auto-advance. Badges populate instantly on subsequent requests from cache.</td>
-                  <td>⚡ Instant results, fastest playback start time</td>
-                  <td>Maximum protection — you almost never see a failure screen. If the one you click fails, the addon plays the very next verified result per your sorting. Sessions expire when you save config changes.</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <details class="advanced-settings">
+            <summary>Compare all protection modes and the pre-cache option</summary>
+            <div class="protection-info-table">
+              <h4 class="compact">Protection Modes</h4>
+              <table class="info-table">
+                <thead>
+                  <tr>
+                    <th>Mode</th>
+                    <th>How it works</th>
+                    <th>Speed</th>
+                    <th>Trade-offs</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr data-mode="none">
+                    <td><strong>No Protection</strong></td>
+                    <td>Plays the stream you click directly. If the NZB has missing articles, Infinidysk shows a failure video.</td>
+                    <td>⚡ Instant</td>
+                    <td>No safety net — broken NZBs show a failure screen. Stream links stay valid as long as the file exists in Infinidysk.</td>
+                  </tr>
+                  <tr data-mode="auto-advance">
+                    <td><strong>Auto-Advance Only</strong></td>
+                    <td>If the stream you click fails in Infinidysk, the addon automatically advances to and plays the next available NZB. No health badges are shown.</td>
+                    <td>⚡ Instant start, slow failover</td>
+                    <td>If the one you click fails, the addon plays the very next result per your sorting. Auto-advance can take 5–30s while Infinidysk processes the next NZB, depending on file size. Not suitable for large files. Sessions expire when you save config changes.</td>
+                  </tr>
+                  <tr data-mode="health-check">
+                    <td><strong>Upfront Health Check</strong></td>
+                    <td>Spends 5–10 seconds verifying NZBs before returning results. Streams show ✅ (verified), ⚠️ (unverified), or 🚫 (blocked) badges — you play exactly what you see.</td>
+                    <td>🕐 5–10s before results, depending on your indexer speeds</td>
+                    <td>Slower initial load. You always know what's healthy before clicking. Stream links stay valid as long as the file exists in Infinidysk.</td>
+                  </tr>
+                  <tr data-mode="health-check-auto-advance">
+                    <td><strong>Upfront Health Check + Auto-Advance</strong></td>
+                    <td>Same upfront health check with badges. In the rare case a verified NZB still fails in Infinidysk, the addon automatically advances to the next healthy stream.</td>
+                    <td>🕐 5–10s before results, depending on your indexer speeds</td>
+                    <td>Best of both — badges for visibility, auto-advance for safety. Slightly slower initial load.</td>
+                  </tr>
+                  <tr data-mode="smart-play-only">
+                    <td><strong>BG Health Check + Smart Play</strong></td>
+                    <td>Health checks run in the background while results load instantly. The "🎯 Smart Play" stream at the top picks the first verified NZB. Normal streams play exactly what you click — no auto-advance, no surprises. If a normal stream fails, you see the failure screen. Badges populate instantly on subsequent requests from cache. Stream links stay valid as long as the file exists in Infinidysk.</td>
+                    <td>⚡ Instant results, fastest playback start time</td>
+                    <td>You always play what you click. Use this if you are picky about what you play. Only Smart Play itself has built-in auto-advance to the next verified NZB.</td>
+                  </tr>
+                  <tr data-mode="smart-play">
+                    <td><strong>BG Health Check + Smart Play + Auto-Advance</strong></td>
+                    <td>Same as above, plus auto-advance on all streams. If any stream you click fails in Infinidysk, the addon automatically advances to the next available NZB. Smart Play also has its own auto-advance. Badges populate instantly on subsequent requests from cache.</td>
+                    <td>⚡ Instant results, fastest playback start time</td>
+                    <td>Maximum protection — you almost never see a failure screen. If the one you click fails, the addon plays the very next verified result per your sorting. Sessions expire when you save config changes.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
 
-          <div class="protection-info-table">
-            <h4 class="compact">Pre-cache Option</h4>
-            <table class="info-table">
-              <thead>
-                <tr>
-                  <th>Setting</th>
-                  <th>Behavior</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>ON</strong></td>
-                  <td>With Smart Play, the fastest-verified NZB is queued to NZBDav immediately. Without Smart Play, the top result is pre-downloaded before you click. Speeds up playback for the top result but may delay other results if NZBDav is busy processing the pre-cached file.</td>
-                </tr>
-                <tr>
-                  <td><strong>OFF</strong></td>
-                  <td>Nothing is queued until you click. Your click gets NZBDav's full attention.</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+            <div class="protection-info-table">
+              <h4 class="compact">Pre-cache Option</h4>
+              <table class="info-table">
+                <thead>
+                  <tr>
+                    <th>Setting</th>
+                    <th>Behavior</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>ON</strong></td>
+                    <td>With Smart Play, the fastest-verified NZB is queued to Infinidysk immediately. Without Smart Play, the top result is pre-downloaded before you click. Speeds up playback for the top result but may delay other results if Infinidysk is busy processing the pre-cached file.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>OFF</strong></td>
+                    <td>Nothing is queued until you click. Your click gets Infinidysk's full attention.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
         </section>
 
-        <section class="group" id="healthCheckCredentialsGroup">
+        <section data-status="provider" class="group" id="healthCheckCredentialsGroup">
           <h3>NNTP Health Check Credentials</h3>
           <div class="health-check-notes">
             <p class="field-hint"><strong>Health check:</strong> Lightweight verification that the required articles are available.</p>
@@ -930,7 +958,7 @@ health'></textarea>
               <input name="NZB_TRIAGE_NNTP_PASS" type="password" autocomplete="new-password" data-health-required="true" />
             </label>
             <label>Number of NZBs to Inspect
-              <select name="NZB_TRIAGE_MAX_CANDIDATES" data-health-required="true">
+              <select name="NZB_TRIAGE_MAX_CANDIDATES" data-default-label="Default (25)" data-health-required="true">
                 <option value="2">2</option>
                 <option value="4">4</option>
                 <option value="6">6</option>
@@ -939,7 +967,7 @@ health'></textarea>
             </label>
             <label>Max Usenet Connections
               <input name="NZB_TRIAGE_MAX_CONNECTIONS" type="number" min="2" max="12" step="1" data-health-required="true" />
-              <span class="field-hint">Choose between 4 and 12. <strong>Ensure the combined total of these connections plus any NZBDav connections stays within your provider's max.</strong></span>
+              <span class="field-hint">Choose between 4 and 12. <strong>Ensure the combined total of these connections plus any Infinidysk connections stays within your provider's max.</strong></span>
             </label>
 
           </div>
@@ -949,7 +977,8 @@ health'></textarea>
           </div>
         </section>
 
-        <section class="group">
+        <p class="group-label">Titles and episodes</p>
+        <section data-status="tmdb" class="group">
           <h3>TMDb Metadata & Localization (Recommended)</h3>
           <p class="hint">When enabled, fetches metadata directly from TMDb (skips Cinemeta) and adds localized title searches for non-English content. Example: A Telugu movie will search with its original Telugu title, English title, and any additional languages you select below.</p>
           <label class="checkbox">
@@ -1062,7 +1091,7 @@ health'></textarea>
           </div>
         </section>
 
-        <section class="group">
+        <section data-status="tvdb" class="group">
           <h3>TVDB ID Mapping (Recommended)</h3>
           <p class="hint">Enable to resolve TVDB ↔ IMDb IDs for series. This improves ID-based searches when only one of the IDs is available.</p>
           <label class="checkbox">
@@ -1081,7 +1110,23 @@ health'></textarea>
           </div>
         </section>
 
-        <section class="group" data-profile-section="Addon Name">
+        <section data-status="daily" class="group">
+          <h3>Daily &amp; Late-Night Shows</h3>
+          <p class="hint">Talk shows, news, soaps, quiz shows and wrestling are released under the day they aired (<code>Jimmy.Fallon.2026.12.16</code>) instead of a season and episode number. When you open an episode of such a show, its air date is looked up and searched as well.</p>
+          <label class="checkbox">
+            <input name="DAILY_SHOWS_ENABLED" type="checkbox" />
+            <span>Search Daily Shows by Air Date</span>
+          </label>
+          <div class="tmdb-row">
+            <label>More Daily Shows (optional)
+              <input name="DAILY_SHOWS_IDS" type="text" autocomplete="off" placeholder="tt0115147, tt3444938" />
+              <span class="field-hint">Daily shows are recognized on their own. If one is missed, add its IMDb ID here: the <code>tt...</code> number in the address of its page on imdb.com. Separate several with commas.</span>
+            </label>
+          </div>
+        </section>
+
+        <p class="group-label">The addon itself</p>
+        <section data-status="addon" class="group" data-profile-section="Addon Name">
           <h3>Addon Metadata</h3>
           <div class="field-grid">
             <label>Addon Display Name
@@ -1090,6 +1135,7 @@ health'></textarea>
             </label>
             <label>Public Base URL
               <input name="ADDON_BASE_URL" type="url" placeholder="https://example.com" />
+              <span class="field-hint">The address where Stremio reaches this addon. Stremio usually needs <code>https://</code>, except for <code>http://127.0.0.1</code> on the same device.</span>
             </label>
             <label>Stream Token (required - auto-generated if blank)
               <input name="ADDON_STREAM_TOKEN" type="text" autocomplete="off" />
@@ -1100,7 +1146,7 @@ health'></textarea>
 
         <div class="actions">
           <button type="submit" class="primary">Save Changes</button>
-          <span id="saveStatus" class="status-message"></span>
+          <span id="saveStatus" class="status-message" role="status"></span>
           <p id="sourceGuardNotice" class="warning hidden">
             Select a manager, enable Easynews, or turn on at least one direct Newznab indexer before saving.
           </p>
@@ -1110,7 +1156,7 @@ health'></textarea>
       <div class="manifest-row">
         <div class="manifest-info">
           <strong>Manifest URL</strong>
-          <p id="manifestDescription" class="hint">Use the buttons to copy or install the addon once HTTPS and your token are set.</p>
+          <p id="manifestDescription" class="hint"></p>
         </div>
         <div class="manifest-actions">
           <button type="button" class="secondary" id="installStremioWeb" disabled>Install via Stremio Web</button>

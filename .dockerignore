@@ -4,9 +4,10 @@ Dockerfile
 .dockerignore
 .git
 .gitignore
-.env
-config/runtime-env.json
-config/*.json
+.env*
+!.env.example
+*.log
+config/*.json*
 *.md~
 
 

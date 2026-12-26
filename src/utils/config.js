@@ -73,6 +73,14 @@ function toPositiveInt(value, defaultValue) {
   return Math.floor(parsed);
 }
 
+// How many extra articles a health check looks at. Each costs a request to the
+// provider for every release, so there is a limit.
+function toSampleCount(value, defaultValue) {
+  const parsed = toFiniteNumber(value, null);
+  if (parsed === null || parsed < 0) return defaultValue;
+  return Math.min(50, Math.floor(parsed));
+}
+
 function toBoolean(value, defaultValue = false) {
   if (value === undefined || value === null || value === '') return defaultValue;
   if (typeof value === 'boolean') return value;
@@ -225,6 +233,7 @@ module.exports = {
   stripTrailingSlashes,
   toFiniteNumber,
   toPositiveInt,
+  toSampleCount,
   toBoolean,
   parseCommaList,
   parsePathList,

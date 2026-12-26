@@ -11,8 +11,10 @@ module.exports = function createCatalogHandler(getConfig) {
     }
     const { STREAMING_MODE, NZBDAV_HISTORY_CATALOG_LIMIT, ADDON_BASE_URL } = cfg;
 
+    // Stremio keeps asking for the catalog until the addon is installed again, and
+    // shows an error for anything but a list.
     if (STREAMING_MODE === 'native' || NZBDAV_HISTORY_CATALOG_LIMIT <= 0) {
-      res.status(404).json({ metas: [] });
+      res.json({ metas: [] });
       return;
     }
 
@@ -29,19 +31,20 @@ module.exports = function createCatalogHandler(getConfig) {
       return;
     }
 
-    const skip = Math.max(0, parseInt(req.query.skip || '0', 10) || 0);
-    const limit = Math.max(0, Math.min(200, NZBDAV_HISTORY_CATALOG_LIMIT));
-    if (limit === 0) {
+    // The first page already holds everything up to the limit, so the next is empty.
+    const extra = new URLSearchParams(req.params.extra || '');
+    const skip = Math.max(0, parseInt(extra.get('skip') || req.query.skip || '0', 10) || 0);
+    const limit = Math.min(200, NZBDAV_HISTORY_CATALOG_LIMIT);
+    if (skip >= limit) {
       res.json({ metas: [] });
       return;
     }
 
     const categoryForType = nzbdavService.getNzbdavCategory(type);
-    const historyMap = await nzbdavService.fetchCompletedNzbdavHistory([categoryForType], limit + skip);
+    const historyMap = await nzbdavService.fetchCompletedNzbdavHistory([categoryForType], limit);
     const entries = Array.from(historyMap.values());
-    const slice = entries.slice(skip, skip + limit);
 
-    const metas = await buildNzbdavMetas(slice, type, ADDON_BASE_URL);
+    const metas = await buildNzbdavMetas(entries.slice(skip, limit), type, ADDON_BASE_URL);
 
     res.json({ metas });
   };

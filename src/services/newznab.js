@@ -5,12 +5,22 @@ const { getDefaultSearchUserAgent, getDefaultDownloadUserAgent } = require('../u
 const { buildProxyAgents } = require('../utils/proxyAgent');
 
 const MAX_NEWZNAB_INDEXERS = 20;
-const NEWZNAB_FIELD_SUFFIXES = ['ENDPOINT', 'API_KEY', 'API_PATH', 'NAME', 'INDEXER_ENABLED', 'PAID', 'PAID_LIMIT', 'ZYCLOPS', 'SEARCH_UA', 'DOWNLOAD_UA', 'PROXY'];
+const NEWZNAB_FIELD_SUFFIXES = ['ENDPOINT', 'API_KEY', 'API_PATH', 'NAME', 'INDEXER_ENABLED', 'PAID', 'PAID_LIMIT', 'SEARCH_UA', 'DOWNLOAD_UA', 'PROXY'];
 const NEWZNAB_NUMBERED_KEYS = [];
 for (let i = 1; i <= MAX_NEWZNAB_INDEXERS; i += 1) {
   const idx = String(i).padStart(2, '0');
   NEWZNAB_FIELD_SUFFIXES.forEach((suffix) => {
     NEWZNAB_NUMBERED_KEYS.push(`NEWZNAB_${suffix}_${idx}`);
+  });
+}
+// Per-indexer keys that are no longer read. Cleared on admin save so stale
+// values do not linger in the runtime env file.
+const RETIRED_NEWZNAB_FIELD_SUFFIXES = ['ZYCLOPS'];
+const RETIRED_NEWZNAB_NUMBERED_KEYS = [];
+for (let i = 1; i <= MAX_NEWZNAB_INDEXERS; i += 1) {
+  const idx = String(i).padStart(2, '0');
+  RETIRED_NEWZNAB_FIELD_SUFFIXES.forEach((suffix) => {
+    RETIRED_NEWZNAB_NUMBERED_KEYS.push(`NEWZNAB_${suffix}_${idx}`);
   });
 }
 
@@ -340,6 +350,18 @@ function loadCapsCacheFromEnv() {
   }
 }
 
+// For every request to an indexer: some refuse the HTTP library's own headers.
+function buildRequestHeaders(config) {
+  return {
+    'User-Agent': config.searchUserAgent || getDefaultSearchUserAgent(),
+    // Match Prowlarr's .NET HttpClient (AutomaticDecompression = GZip|Deflate)
+    // rather than axios's default "gzip, compress, deflate, br" + JSON Accept,
+    // which would give the addon away as a Node client.
+    Accept: '*/*',
+    'Accept-Encoding': 'gzip, deflate',
+  };
+}
+
 async function fetchNewznabCaps(config, options = {}) {
   if (!config?.endpoint || !config.apiKey) return null;
   const requestUrl = config.baseUrl || `${config.endpoint}${config.apiPath}`;
@@ -349,21 +371,13 @@ async function fetchNewznabCaps(config, options = {}) {
     timeout: options.timeoutMs || 12000,
     responseType: 'text',
     validateStatus: () => true,
-    headers: {
-      // Per-indexer override wins; fallback to the global default (which in
-      // turn honours WebUI USER_AGENT_SEARCH). Mirrors fetchIndexerResults()
-      // so all Newznab HTTP calls from this module send the same UA.
-      'User-Agent': config.searchUserAgent || getDefaultSearchUserAgent(),
-      Accept: '*/*',
-      'Accept-Encoding': 'gzip, deflate',
-    },
+    headers: buildRequestHeaders(config),
     proxy: false,
     ...(buildProxyAgents(config.proxy, requestUrl) || {}),
   });
-  const contentType = response.headers?.['content-type'];
   const body = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
   if (response.status === 401 || response.status === 403) {
-    const protectionBlock = detectProtectionBlock(response.status, contentType, body);
+    const protectionBlock = detectProtectionBlock(response.status, response.headers?.['content-type'], body);
     if (protectionBlock) {
       throw new Error(protectionBlock);
     }
@@ -424,24 +438,21 @@ async function refreshCapsCache(configs, options = {}) {
   const eligible = filterUsableConfigs(configs, { requireEnabled: true, requireApiKey: true });
   const results = {};
   await Promise.all(eligible.map(async (config) => {
+    let supportedParams = null;
     try {
-      const supportedParams = await fetchNewznabCaps(config, { ...options, forceRefresh: true });
-      if (supportedParams) {
-        results[config.dedupeKey] = {
-          search: Array.from(supportedParams.search || []),
-          tvsearch: Array.from(supportedParams.tvsearch || []),
-          movie: Array.from(supportedParams.movie || []),
-        };
-      }
+      supportedParams = await fetchNewznabCaps(config, { ...options, forceRefresh: true });
     } catch (error) {
-      console.warn(`[NEWZNAB][CAPS] Failed to fetch caps for ${config.displayName || config.dedupeKey}, using defaults:`, error?.message || error);
-      const defaults = getDefaultCaps();
-      results[config.dedupeKey] = {
-        search: Array.from(defaults.search),
-        tvsearch: Array.from(defaults.tvsearch),
-        movie: Array.from(defaults.movie),
-      };
+      console.warn(`[NEWZNAB][CAPS] Failed to fetch caps for ${config.displayName || config.dedupeKey}, keeping what is known:`, error?.message || error);
+      supportedParams = newznabCapsCache.get(config.dedupeKey)?.supportedParams || getDefaultCaps();
     }
+    if (!supportedParams) return;
+    // The searches read this map, the caller stores the result.
+    newznabCapsCache.set(config.dedupeKey, { supportedParams, fetchedAt: Date.now() });
+    results[config.dedupeKey] = {
+      search: Array.from(supportedParams.search || []),
+      tvsearch: Array.from(supportedParams.tvsearch || []),
+      movie: Array.from(supportedParams.movie || []),
+    };
   }));
   return results;
 }
@@ -463,34 +474,6 @@ function extractRequiredIdParams(plan) {
 
 loadCapsCacheFromEnv();
 
-const ZYCLOPS_ENDPOINT = 'https://zyclops.elfhosted.com';
-const ZYCLOPS_API_PATH = '/api';
-
-function getZyclopsProviderHost() {
-  return (process.env.NZB_TRIAGE_NNTP_HOST || '').trim();
-}
-
-function applyZyclopsTransform(config) {
-  if (!config || !config.zyclopsEnabled) return config;
-  const providerHost = getZyclopsProviderHost();
-  if (!providerHost) {
-    console.warn(`[NEWZNAB][${config.displayName}] Zyclops enabled but no NNTP host configured — skipping transform`);
-    return config;
-  }
-  const originalBaseUrl = `${config.endpoint}${config.apiPath}`;
-  const zyclopsApiKey = `${config.apiKey}&target=${encodeURIComponent(originalBaseUrl)}&provider_host=${encodeURIComponent(providerHost)}`;
-  return {
-    ...config,
-    endpoint: ZYCLOPS_ENDPOINT,
-    apiPath: ZYCLOPS_API_PATH,
-    apiKey: zyclopsApiKey,
-    baseUrl: `${ZYCLOPS_ENDPOINT}${ZYCLOPS_API_PATH}`,
-    _zyclopsOriginalEndpoint: config.endpoint,
-    _zyclopsOriginalApiPath: config.apiPath,
-    _zyclopsOriginalApiKey: config.apiKey,
-  };
-}
-
 function buildIndexerConfig(source, idx, { includeEmpty = false } = {}) {
   const key = String(idx).padStart(2, '0');
   const endpoint = toTrimmedString(source[`NEWZNAB_ENDPOINT_${key}`]);
@@ -504,8 +487,6 @@ function buildIndexerConfig(source, idx, { includeEmpty = false } = {}) {
   const isPaid = parseBoolean(paidRaw, false);
   const paidLimitRaw = source[`NEWZNAB_PAID_LIMIT_${key}`];
   const paidLimit = isPaid ? parsePaidLimit(paidLimitRaw, 6) : null;
-  const zyclopsRaw = source[`NEWZNAB_ZYCLOPS_${key}`];
-  const zyclopsEnabled = parseBoolean(zyclopsRaw, false);
   const searchUserAgent = toTrimmedString(source[`NEWZNAB_SEARCH_UA_${key}`]);
   const downloadUserAgent = toTrimmedString(source[`NEWZNAB_DOWNLOAD_UA_${key}`]);
   // Per-indexer proxy URL (blank => direct). Intentionally NOT part of
@@ -521,7 +502,7 @@ function buildIndexerConfig(source, idx, { includeEmpty = false } = {}) {
   const displayName = name || (normalizedEndpoint ? extractHost(normalizedEndpoint) : `Indexer ${idx}`);
   const slug = displayName.toLowerCase().replace(/[^a-z0-9]+/gi, '-');
 
-  const rawConfig = {
+  return {
     id: key,
     ordinal: idx,
     endpoint: normalizedEndpoint,
@@ -532,7 +513,6 @@ function buildIndexerConfig(source, idx, { includeEmpty = false } = {}) {
     enabled,
     isPaid,
     paidLimit,
-    zyclopsEnabled,
     searchUserAgent,
     downloadUserAgent,
     proxy,
@@ -540,8 +520,6 @@ function buildIndexerConfig(source, idx, { includeEmpty = false } = {}) {
     dedupeKey: slug || `indexer-${key}`,
     baseUrl: normalizedEndpoint ? `${normalizedEndpoint}${apiPath}` : '',
   };
-
-  return applyZyclopsTransform(rawConfig);
 }
 
 function buildIndexerConfigs(source = {}, options = {}) {
@@ -669,6 +647,32 @@ function getProxyForIndexer(identifier) {
   return null;
 }
 
+const bareHost = (url) => {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^(?:www|api)\./, '');
+  } catch (_) {
+    return null;
+  }
+};
+
+/**
+ * Find the Direct Newznab indexer a download link belongs to by its host, for
+ * callers that only have the URL. Returns the dedupeKey, or null when no
+ * indexer serves that host (a manager link, for example).
+ */
+function findIndexerIdByUrl(downloadUrl) {
+  const host = bareHost(downloadUrl);
+  if (!host) return null;
+  const configs = buildIndexerConfigs(process.env, { includeEmpty: false });
+  const matches = configs.filter((config) => {
+    const indexerHost = bareHost(config.endpoint);
+    return indexerHost && (host === indexerHost || host.endsWith(`.${indexerHost}`));
+  });
+  // Two entries can share a host. Prefer one with a proxy, so that a doubtful
+  // link is never fetched directly.
+  return (matches.find((config) => config.proxy) || matches[0])?.dedupeKey || null;
+}
+
 // Seed default caps for any enabled indexer that has no cached caps
 (function seedDefaultCaps() {
   const configs = buildIndexerConfigs(process.env, { includeEmpty: false });
@@ -766,8 +770,8 @@ function ensureArray(value) {
   return Array.isArray(value) ? value : [value];
 }
 
-function buildAttrMap(item) {
-  const map = {};
+function listAttrs(item) {
+  const attrs = [];
   const sources = [];
   const addSource = (source) => {
     if (!source) return;
@@ -791,12 +795,10 @@ function buildAttrMap(item) {
     const name = toTrimmedString(payload.name || payload.Name || payload.field || payload.Field || payload.key || payload.Key).toLowerCase();
     if (!name) return;
     const value = payload.value ?? payload.Value ?? payload.content ?? payload.Content ?? payload['#text'] ?? payload.text;
-    if (value !== undefined && value !== null) {
-      map[name] = value;
-    }
+    if (value !== undefined && value !== null) attrs.push([name, value]);
   });
 
-  return map;
+  return attrs;
 }
 
 function parseGuid(rawGuid) {
@@ -838,13 +840,21 @@ function isLikelyNzb(url) {
   );
 }
 
-function normalizeNewznabItem(item, config, { filterNzbOnly = false } = {}) {
+// Most feeds give the size of the release here, some the size of the NZB file.
+const MIN_ENCLOSURE_RELEASE_BYTES = 50 * 1024 * 1024;
+
+function getEnclosureSize(enclosure) {
+  const size = Number([].concat(enclosure)[0]?.length);
+  return size >= MIN_ENCLOSURE_RELEASE_BYTES ? size : undefined;
+}
+
+function normalizeNewznabItem(item, config, { filterNzbOnly = false, useGuidLink = true } = {}) {
   if (!item) return null;
   const parsedGuid = parseGuid(item.guid || item.GUID);
   let downloadUrl = null;
 
   // Prefer GUID when it already points at an NZB (SceneNZBs et al.)
-  if (parsedGuid && isLikelyNzb(parsedGuid)) {
+  if (useGuidLink && parsedGuid && isLikelyNzb(parsedGuid)) {
     downloadUrl = parsedGuid;
   }
 
@@ -868,8 +878,10 @@ function normalizeNewznabItem(item, config, { filterNzbOnly = false } = {}) {
     return null;
   }
 
-  const attrMap = buildAttrMap(item);
-  const sizeValue = attrMap.size || attrMap.filesize || attrMap['contentlength'] || item.size || item.Size;
+  const attrs = listAttrs(item);
+  const attrMap = Object.fromEntries(attrs);
+  const sizeValue = attrMap.size || attrMap.filesize || attrMap['contentlength'] || item.size || item.Size
+    || getEnclosureSize(item.enclosure);
   const publishDate = item.pubDate || item.pubdate || attrMap.pubdate || attrMap['publishdate'] || attrMap['usenetdate'];
   const title = toTrimmedString(item.title || item.Title || item.name || downloadUrl);
 
@@ -884,6 +896,12 @@ function normalizeNewznabItem(item, config, { filterNzbOnly = false } = {}) {
     indexerId: config.dedupeKey,
     _sourceType: 'newznab',
   };
+
+  // Audio languages, one attribute each or all in one: "English - French".
+  const languages = attrs
+    .filter(([name]) => name === 'language')
+    .flatMap(([, value]) => String(value).split(/[,;|/]|\s-\s/));
+  if (languages.length > 0) resolved.indexerLanguages = languages;
 
   if (attrMap.age) resolved.age = attrMap.age;
   if (attrMap.category) resolved.category = attrMap.category;
@@ -911,6 +929,13 @@ function normalizeNewznabItem(item, config, { filterNzbOnly = false } = {}) {
   return resolved;
 }
 
+/**
+ * Asks one indexer.
+ * @param {object} [options]
+ * @param {object} [options.extraParams] - further query parameters
+ * @param {boolean} [options.useGuidLink] - false when the feed is a manager's: its
+ *   own link has to be used, not the one of the indexer behind it
+ */
 async function fetchIndexerResults(config, plan, options) {
   const supportedParams = options.supportedParams instanceof Set ? options.supportedParams : null;
   let effectivePlan = plan;
@@ -930,7 +955,7 @@ async function fetchIndexerResults(config, plan, options) {
       effectivePlan = { ...effectivePlan, rawQuery: null };
     }
   }
-  const params = buildSearchParams(effectivePlan);
+  const params = { ...buildSearchParams(effectivePlan), ...options.extraParams };
   params.apikey = config.apiKey;
   const requestUrl = config.baseUrl || `${config.endpoint}${config.apiPath}`;
   const safeParams = { ...params, apikey: maskApiKey(params.apikey) };
@@ -953,14 +978,7 @@ async function fetchIndexerResults(config, plan, options) {
     params,
     timeout: options.timeoutMs || DEFAULT_REQUEST_TIMEOUT_MS,
     responseType: 'text',
-    headers: {
-      'User-Agent': config.searchUserAgent || getDefaultSearchUserAgent(),
-      // Match Prowlarr's .NET HttpClient (AutomaticDecompression = GZip|Deflate)
-      // rather than axios's default "gzip, compress, deflate, br" + JSON Accept,
-      // which would give the addon away as a Node client.
-      Accept: '*/*',
-      'Accept-Encoding': 'gzip, deflate',
-    },
+    headers: buildRequestHeaders(config),
     validateStatus: () => true,
     proxy: false,
     ...(buildProxyAgents(config.proxy, requestUrl) || {}),
@@ -997,7 +1015,7 @@ async function fetchIndexerResults(config, plan, options) {
   const channel = parsed?.channel || parsed?.rss?.channel || parsed?.rss?.Channel || parsed?.rss;
   const itemsRaw = channel?.item || channel?.Item || parsed?.item || [];
   const items = ensureArray(itemsRaw)
-    .map((item) => normalizeNewznabItem(item, config, { filterNzbOnly: options.filterNzbOnly }))
+    .map((item) => normalizeNewznabItem(item, config, options))
     .filter(Boolean);
 
   return { config, items };
@@ -1136,14 +1154,7 @@ async function testNewznabCaps(config, options = {}) {
     timeout: options.timeoutMs || 12000,
     responseType: 'text',
     validateStatus: () => true,
-    headers: {
-      // Per-indexer override wins; fallback to the global default (which in
-      // turn honours WebUI USER_AGENT_SEARCH). Mirrors fetchIndexerResults()
-      // so test-connection requests use the same UA as real searches.
-      'User-Agent': config.searchUserAgent || getDefaultSearchUserAgent(),
-      Accept: '*/*',
-      'Accept-Encoding': 'gzip, deflate',
-    },
+    headers: buildRequestHeaders(config),
     proxy: false,
     ...(buildProxyAgents(config.proxy, requestUrl) || {}),
   });
@@ -1191,12 +1202,15 @@ async function testNewznabCaps(config, options = {}) {
 module.exports = {
   MAX_NEWZNAB_INDEXERS,
   NEWZNAB_NUMBERED_KEYS,
+  RETIRED_NEWZNAB_NUMBERED_KEYS,
   getEnvNewznabConfigs,
   getNewznabConfigsFromValues,
   filterUsableConfigs,
   getDownloadUserAgentForIndexer,
   getSearchUserAgentForIndexer,
   getProxyForIndexer,
+  findIndexerIdByUrl,
+  fetchIndexerResults,
   buildIndexerLookupCandidates,
   searchNewznabIndexers,
   testNewznabCaps,
