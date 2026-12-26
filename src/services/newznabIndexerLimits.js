@@ -1,5 +1,7 @@
 const { normalizeIndexerToken } = require('../utils/parsers');
 
+const DEFAULT_GRAB_LIMIT = 6;
+
 function getPaidDirectIndexerTokens(configs = []) {
   return configs
     .filter((config) => config && config.isPaid)
@@ -11,7 +13,7 @@ function buildPaidIndexerLimitMap(configs = []) {
   const limitMap = new Map();
   (configs || []).forEach((config) => {
     if (!config || !config.isPaid) return;
-    const limit = Number.isFinite(config.paidLimit) ? config.paidLimit : 6;
+    const limit = Number.isFinite(config.paidLimit) ? config.paidLimit : DEFAULT_GRAB_LIMIT;
     const tokens = [
       config.slug,
       config.dedupeKey,
@@ -29,4 +31,4 @@ function buildPaidIndexerLimitMap(configs = []) {
   return limitMap;
 }
 
-module.exports = { getPaidDirectIndexerTokens, buildPaidIndexerLimitMap };
+module.exports = { getPaidDirectIndexerTokens, buildPaidIndexerLimitMap, DEFAULT_GRAB_LIMIT };

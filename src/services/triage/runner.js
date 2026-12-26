@@ -132,9 +132,9 @@ function summarizeDecision(decision) {
 
   let status = 'blocked';
   if (decision?.decision === 'accept' && blockers.length === 0) {
-    // An archive nobody could look into stays unverified, even when its articles exist.
-    const archiveUnproven = warnings.includes('rar-m0-unverified');
-    const positiveFinding = !archiveUnproven && archiveFindings.some((finding) => {
+    // What nobody could look into stays unverified, even when its articles exist.
+    const isUnproven = warnings.includes('rar-m0-unverified') || warnings.includes('video-start-unverified');
+    const positiveFinding = !isUnproven && archiveFindings.some((finding) => {
       const label = String(finding?.status || '').toLowerCase();
       return label === 'rar-stored' || label === 'sevenzip-stored' || label === 'segment-ok';
     });

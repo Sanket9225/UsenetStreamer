@@ -8,6 +8,7 @@ const { sortStreams } = require('../src/services/sort/sortEngine');
 const { filterStreams } = require('../src/services/sort/filter');
 const { annotateNzbResult, buildStreamCacheKey } = require('../src/utils/helpers');
 const { dedupeResultsByTitle } = require('../src/utils/resultUtils');
+const { parseRequestedEpisode, isOtherEpisode, pickEpisodeFile } = require('../src/utils/parsers');
 const { toSampleCount } = require('../src/utils/config');
 const { listSearchSources, selectSearchSources } = require('../src/services/searchSources');
 const createCatalogHandler = require('../src/routes/catalog');
@@ -134,4 +135,54 @@ test('a catalog that is switched off is an empty list, not an error', async () =
 
 test('sample counts of the health check are read and limited', () => {
   assert.deepStrictEqual(['8', '0', '', undefined, '-1', 'x', '9999', '2.7'].map((value) => toSampleCount(value, 1)), [8, 0, 1, 1, 1, 1, 50, 2]);
+});
+
+test('results that are written to the cache again do not get younger', () => {
+  const key = buildStreamCacheKey({ type: 'movie', id: 'tt9' });
+  const expiresAt = Date.now() + 60000;
+  cache.setStreamCacheEntry(key, { streams: [1] }, {}, { expiresAt });
+  assert.strictEqual(cache.getStreamCacheEntry(key).expiresAt, expiresAt);
+  cache.setStreamCacheEntry(key, { streams: [1] }, {}, { expiresAt: Date.now() - 1 });
+  assert.ok(!cache.getStreamCacheEntry(key));
+});
+
+test('a link knows its episode better than its ID does', () => {
+  const read = (id, query) => Object.values(parseRequestedEpisode('series', id, query)).join('x');
+  assert.strictEqual(read('tt1:2:3'), '2x3');
+  assert.strictEqual(read('tmdb:55:2:3'), '2x3');
+  // The fifth episode of anime 123, which is season 2 elsewhere.
+  assert.strictEqual(read('kitsu:123:5', { season: '2', episode: '17' }), '2x17');
+  assert.strictEqual(read('tt1:0:3'), '0x3');
+});
+
+test('a special keeps season 0', () => {
+  assert.deepStrictEqual(['season', 'episode'].map((key) => annotateNzbResult({ title: 'Mock.Show.S00E03.1080p.WEB.H264-GRP' }, 0)[key]), [0, 3]);
+});
+
+test('releases of another episode are recognised', () => {
+  const isOther = (name) => isOtherEpisode(`Mock.Show.${name}.1080p.WEB.H264-GRP`, { season: 1, episode: 5 });
+  assert.deepStrictEqual(['S01E06', 'S01E15', 'S01E50', 'S01E01-E04', '1x06'].filter((name) => !isOther(name)), []);
+  // The episode itself, packs, and names that count or date in another way.
+  assert.deepStrictEqual(
+    ['S01E05', 'S01E005', 'S01E04E05', 'S01E05-E06', 'S01E04-E06', 'S01E04.S01E05', '1x05', 'S01', 'S01-S03', 'Season.1', '2026.12.16', '105', 'E17', 'COMPLETE']
+      .filter(isOther), [],
+  );
+});
+
+test('the video of the requested episode is picked', () => {
+  const pick = (names, season = 1, episode = 1) => pickEpisodeFile(
+    names.map((name, index) => ({ name, size: 100 + index })), { season, episode },
+  )?.name;
+  const pack = ['Show.S01E01.mkv', 'Show.S01E10.mkv', 'Show.S01E11.mkv', 'Show.S01E100.mkv'];
+  assert.strictEqual(pick(pack, 1, 1), pack[0]);
+  assert.strictEqual(pick(pack, 1, 10), pack[1]);
+  assert.strictEqual(pick(pack, 1, 100), pack[3]);
+  assert.strictEqual(pick(pack, 1, 7), undefined);
+  assert.strictEqual(pick(['Show 1x01.mkv', 'Show 1x10.mkv'], 1, 1), 'Show 1x01.mkv');
+  assert.strictEqual(pick(['[Grp] Show - 05 [1080p].mkv', '[Grp] Show - 06 [1080p].mkv'], 1, 5), '[Grp] Show - 05 [1080p].mkv');
+  // Names that say nothing, or a single episode with another number: the largest.
+  assert.strictEqual(pick(['sample.mkv', 'k3Jd92ls.mkv'], 1, 5), 'k3Jd92ls.mkv');
+  assert.strictEqual(pick(['Show.S02E17.mkv'], 1, 5), 'Show.S02E17.mkv');
+  assert.strictEqual(pickEpisodeFile([], { season: 1, episode: 5 }), null);
+  assert.strictEqual(pickEpisodeFile([{ name: 'a', size: 1 }, { name: 'b', size: 2 }], null).name, 'b');
 });

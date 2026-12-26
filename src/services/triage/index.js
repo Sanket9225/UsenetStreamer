@@ -25,6 +25,10 @@ function timingLog(event, details) {
 // ZIP is missing on purpose: the streaming server does not open it.
 const ARCHIVE_EXTENSIONS = new Set(['.rar', '.r00', '.r01', '.r02', '.7z']);
 
+// A header lists names and sizes, so even a huge release needs far less than this.
+const MAX_SEVENZIP_ITEMS = 100000;
+const MAX_SEVENZIP_HEADER_BYTES = 64 * 1024 * 1024;
+
 const TRIAGE_ACTIVITY_TTL_MS = 5 * 60 * 1000; // 5 mins window for keep-alives
 let lastTriageActivityTs = 0;
 
@@ -299,21 +303,26 @@ async function triageNzbs(nzbStrings, options = {}) {
   }
 
   const parallelLimit = Math.max(1, Math.min(config.maxParallelNzbs ?? Number.POSITIVE_INFINITY, nzbStrings.length));
-  const results = await runWithDeadline(
-    () => analyzeWithConcurrency({
-      nzbStrings,
-      parallelLimit,
-      config,
-      nntpPool,
-      nntpError,
-    }),
-    healthTimeoutMs,
-  );
+  let results;
+  try {
+    results = await runWithDeadline(
+      () => analyzeWithConcurrency({
+        nzbStrings,
+        parallelLimit,
+        config,
+        nntpPool,
+        nntpError,
+      }),
+      healthTimeoutMs,
+    );
+  } finally {
+    // Also when the deadline has passed, or the connections would stay open.
+    if (shouldClosePool && nntpPool) await closePool(nntpPool, 'one-shot');
+  }
   results.sort((a, b) => a.index - b.index);
   for (const { decision } of results) decisions.push(decision);
 
-  if (shouldClosePool && nntpPool) await closePool(nntpPool, 'one-shot');
-  else if (config.reuseNntpPool && nntpPool && typeof nntpPool.touch === 'function') {
+  if (config.reuseNntpPool && nntpPool && typeof nntpPool.touch === 'function') {
     nntpPool.touch();
   }
 
@@ -447,7 +456,7 @@ async function analyzeSingleNzb(raw, ctx) {
     } catch (err) {
       const missing = err?.code === 'BODY_MISSING';
       if (missing) blockers.add('missing-articles');
-      else warnings.add('body-error');
+      else warnings.add('video-start-unverified');
       archiveFindings.push({
         ...finding,
         status: missing ? 'segment-missing' : 'segment-error',
@@ -456,24 +465,29 @@ async function analyzeSingleNzb(raw, ctx) {
     }
   };
 
-  if (archiveCandidates.length === 0) {
-    warnings.add('no-archive-candidates');
-
+  // The files that are not in an archive: the video when there is one.
+  const checkPlainFiles = async () => {
     const videoFiles = files.filter((file) => isPlayablePost(file.filename));
     const uniqueSegments = collectUniqueSegments(videoFiles.length > 0 ? videoFiles : files);
+    if (uniqueSegments.length === 0 || blockers.size > 0) return;
+    const sampleCount = Math.max(1, Math.floor(ctx.config?.archiveSampleCount ?? 1));
+    const samples = pickRandomElements(uniqueSegments, sampleCount);
+    const [video] = videoFiles.length > 0 ? mainVolumes(videoFiles) : [];
+    await Promise.all([
+      video ? checkVideoStart(video) : null,
+      video ? runStatCheck(video, video.segments.at(-1)) : null,
+      ...samples.map(({ segmentId, file }) => runStatCheck(file, { id: segmentId })),
+    ]);
+  };
+
+  if (archiveCandidates.length === 0) {
+    warnings.add('no-archive-candidates');
 
     if (!ctx.nntpPool) {
       if (ctx.nntpError) warnings.add(`nntp-error:${ctx.nntpError.code ?? ctx.nntpError.message}`);
       else warnings.add('nntp-disabled');
-    } else if (uniqueSegments.length > 0 && blockers.size === 0) {
-      const fallbackSampleCount = Math.max(1, Math.floor(ctx.config?.archiveSampleCount ?? 1));
-      const samples = pickRandomElements(uniqueSegments, fallbackSampleCount);
-      const [video] = videoFiles.length > 0 ? mainVolumes(videoFiles) : [];
-      await Promise.all([
-        video ? checkVideoStart(video) : null,
-        video ? runStatCheck(video, video.segments.at(-1)) : null,
-        ...samples.map(({ segmentId, file }) => runStatCheck(file, { id: segmentId })),
-      ]);
+    } else {
+      await checkPlainFiles();
     }
 
     const decision = blockers.size === 0 ? 'accept' : 'reject';
@@ -517,9 +531,11 @@ async function analyzeSingleNzb(raw, ctx) {
         status: nntpResult.status,
         details: nntpResult.details ?? null,
       });
+      // Subtitles or extras in an archive next to the video itself.
+      const isExtras = hasPlayableVideo && ['rar-no-video', 'sevenzip-no-video'].includes(nntpResult.status);
       if (nntpResult.segmentId) {
         checkedSegments.add(nntpResult.segmentId);
-        if (!['body-missing', 'body-error', 'stat-missing', 'stat-error'].includes(nntpResult.status)) {
+        if (!isExtras && !['body-missing', 'body-error', 'stat-missing', 'stat-error'].includes(nntpResult.status)) {
           archiveFindings.push({
             source: 'nntp-stat',
             filename: archiveWithSegments.filename,
@@ -529,13 +545,12 @@ async function analyzeSingleNzb(raw, ctx) {
           });
         }
       }
-      primaryArchive = archiveWithSegments;
-      const noVideoInside = nntpResult.status === 'rar-no-video' || nntpResult.status === 'sevenzip-no-video';
-      if (noVideoInside && hasPlayableVideo) {
-        // Subtitles or extras in an archive next to the video itself.
+      if (isExtras) {
         storedArchiveFound = true;
-      } else if (handleArchiveStatus(nntpResult.status, blockers, warnings)) {
-        storedArchiveFound = true;
+        await checkPlainFiles();
+      } else {
+        primaryArchive = archiveWithSegments;
+        if (handleArchiveStatus(nntpResult.status, blockers, warnings)) storedArchiveFound = true;
       }
     } else {
       warnings.add('archive-no-segments');
@@ -1342,7 +1357,7 @@ function sz_buildEntries(streams, files) {
 
 function sz_parseUnpackInfo(reader) {
   if (sz_readByte(reader) !== 0x0B) throw new Error('expected-kFolder'); // kFolder
-  const numFolders = sz_readNumber(reader);
+  const numFolders = sz_readCount(reader);
   if (sz_readByte(reader) !== 0) throw new Error('external-folders-unsupported');
 
   const folders = [];
@@ -1407,7 +1422,7 @@ function sz_parseFolder(reader) {
 
 function sz_parsePackInfo(reader) {
   const packPos = sz_readNumber(reader);
-  const numPackStreams = sz_readNumber(reader);
+  const numPackStreams = sz_readCount(reader);
   const packSizes = [];
   while (true) {
     const id = sz_readByte(reader);
@@ -1440,7 +1455,8 @@ function sz_parseSubStreamsInfo(reader, folders) {
   let id = sz_readByte(reader);
   const counts = folders.map(() => 1);
   if (id === 0x0D) { // kNumUnPackStream
-    for (let i = 0; i < folders.length; i++) counts[i] = sz_readNumber(reader);
+    for (let i = 0; i < folders.length; i++) counts[i] = sz_readCount(reader);
+    if (counts.reduce((sum, count) => sum + count, 0) > MAX_SEVENZIP_ITEMS) throw new Error('7z-bad-count');
     id = sz_readByte(reader);
   }
   const listed = id === 0x09; // kSize
@@ -1471,8 +1487,7 @@ function sz_parseSubStreamsInfo(reader, folders) {
 }
 
 function sz_parseFilesInfo(reader) {
-  const numFiles = sz_readNumber(reader);
-  if (numFiles < 0 || numFiles > 100000) throw new Error('bad-file-count');
+  const numFiles = sz_readCount(reader);
   const names = [];
   let emptyStreams = [];
   while (true) {
@@ -1531,7 +1546,7 @@ function sz_parseEncodedHeaderInfo(reader) {
     if (id === 0x00) break; // kEnd
     if (id === 0x06) { // kPackInfo
       packPos = sz_readNumber(reader);
-      const numPackStreams = sz_readNumber(reader);
+      const numPackStreams = sz_readCount(reader);
       while (true) {
         const subId = sz_readByte(reader);
         if (subId === 0x00) break;
@@ -1546,7 +1561,7 @@ function sz_parseEncodedHeaderInfo(reader) {
       }
     } else if (id === 0x07) { // kUnpackInfo
       if (sz_readByte(reader) !== 0x0B) throw new Error('expected-kFolder');
-      numFolders = sz_readNumber(reader);
+      numFolders = sz_readCount(reader);
       if (sz_readByte(reader) !== 0) throw new Error('external-folders-unsupported');
       // Parse the single folder to get coder info
       for (let fi = 0; fi < numFolders; fi++) {
@@ -1678,7 +1693,8 @@ function derive7zAESKey(password, salt, numCyclesPower) {
 
 function decrypt7zAES(encryptedData, password, aesProperties) {
   const params = parse7zAESProperties(aesProperties);
-  if (!params) return null;
+  // 7-Zip itself supports up to 2^24 rounds; more would block the whole addon.
+  if (!params || params.numCyclesPower > 24) return null;
 
   const key = derive7zAESKey(password, params.salt, params.numCyclesPower);
 
@@ -1777,7 +1793,16 @@ async function decompressLzmaBuffer(info, compressedData) {
         filters: [{ id: lzma.FILTER_LZMA2, options: { dictSize: lzma2DictSize(dictByte) } }],
       });
       const chunks = [];
-      decompressor.on('data', (chunk) => chunks.push(chunk));
+      let size = 0;
+      decompressor.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > MAX_SEVENZIP_HEADER_BYTES) {
+          reject(new Error('7z-header-too-large'));
+          decompressor.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
       decompressor.on('end', () => resolve(Buffer.concat(chunks)));
       decompressor.on('error', (err) => reject(err));
       decompressor.end(compressedData);
@@ -1785,7 +1810,7 @@ async function decompressLzmaBuffer(info, compressedData) {
   } else if (methodHex === '030101') {
     // LZMA1: wrap as .lzma format (5 prop bytes + 8 byte uncompressed size LE + data)
     const props = info.coderProperties;
-    if (!props || props.length < 5) return null;
+    if (!props || props.length < 5 || info.unpackSize > MAX_SEVENZIP_HEADER_BYTES) return null;
     const dictSize = Buffer.from(props).readUInt32LE(1);
     const lzmaHeader = Buffer.alloc(13);
     lzmaHeader[0] = props[0]; // LZMA properties byte
@@ -1844,6 +1869,14 @@ function sz_readNumber(reader) {
   }
   // 0xFF: 8 extra bytes already read
   return Number(value);
+}
+
+// How many files, folders or streams follow. A damaged or hostile archive can
+// claim billions, so this is checked before anything is made for each of them.
+function sz_readCount(reader) {
+  const count = sz_readNumber(reader);
+  if (count > MAX_SEVENZIP_ITEMS) throw new Error('7z-bad-count');
+  return count;
 }
 
 function buildDecision(decision, blockers, warnings, meta) {
@@ -1947,7 +1980,12 @@ function fetchSegmentBody(pool, segmentId) {
 
 function fetchSegmentBodyWithClient(client, segmentId) {
   return new Promise((resolve, reject) => {
+    // Without this, a server that stops halfway keeps the connection for good.
+    const timer = setTimeout(() => {
+      reject(Object.assign(new Error('BODY timed out'), { code: 'BODY_TIMEOUT', dropClient: true }));
+    }, BODY_TIMEOUT_MS);
     client.body(`<${segmentId}>`, (err, _articleNumber, _messageId, bodyBuffer) => {
+      clearTimeout(timer);
       if (err) {
         const error = new Error(err.message || 'BODY failed');
         error.code = err.code ?? 'BODY_ERROR';
@@ -2287,6 +2325,7 @@ function decodeYencBuffer(bodyBuffer, maxBytes) {
 
 const DEFAULT_NNTP_CONN_TIMEOUT_MS = 15000;
 const NNTP_LOGIN_TIMEOUT_MS = 10000; // a slow login that works can take several seconds
+const BODY_TIMEOUT_MS = 15000; // for one article, less than 1 MB
 
 async function createNntpClient({ host, port = 119, user, pass, useTLS = false, connTimeout }) {
   if (!NNTP) throw new Error('NNTP client unavailable');
@@ -2431,6 +2470,8 @@ function closeNntpClient(client) {
       client.removeListener('end', finalize);
       client.removeListener('close', finalize);
       client.removeListener('error', finalize);
+      // A server that stalls does not answer the goodbye either.
+      try { client._socket?.destroy(); } catch (_) {}
       resolve();
     };
 

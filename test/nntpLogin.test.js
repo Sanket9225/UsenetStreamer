@@ -3,7 +3,9 @@ const test = require('node:test');
 const assert = require('node:assert');
 const net = require('node:net');
 const readline = require('node:readline');
-const { createNntpClient } = require('../src/services/triage');
+const { createNntpClient, triageNzbs } = require('../src/services/triage');
+const { Usenet } = require('./usenet');
+const { until } = require('./world');
 
 // Logs in to a server that handles the password in its own way.
 async function login(t, onPassword) {
@@ -34,4 +36,24 @@ test('a login may be slow, but not stall', { concurrency: true }, async (t) => {
       assert.ok(Date.now() - start < 2000);
     }),
   ]);
+});
+
+test('a check ends when the server stops halfway an article', { concurrency: true }, async (t) => {
+  const usenet = await new Usenet().listen();
+  t.after(() => usenet.close());
+  const nzb = usenet.post([{ name: 'Mock.Movie.2024.mkv' }]);
+  usenet.stalls = true;
+  const start = Date.now();
+  const check = (options) => triageNzbs([nzb], {
+    nntpConfig: usenet.nntpConfig, nntpMaxConnections: 2, reuseNntpPool: false, archiveSampleCount: 1, ...options,
+  });
+  await Promise.all([
+    t.test('without a deadline', async () => {
+      const { decisions } = await check();
+      assert.ok(Date.now() - start < 20000);
+      assert.ok(decisions[0].warnings.includes('video-start-unverified'));
+    }),
+    t.test('with one', () => assert.rejects(check({ healthCheckTimeoutMs: 1000 }), /timed out|timeout/i)),
+  ]);
+  await until(() => usenet.sockets.size === 0, 'connections stayed open');
 });

@@ -438,24 +438,21 @@ async function refreshCapsCache(configs, options = {}) {
   const eligible = filterUsableConfigs(configs, { requireEnabled: true, requireApiKey: true });
   const results = {};
   await Promise.all(eligible.map(async (config) => {
+    let supportedParams = null;
     try {
-      const supportedParams = await fetchNewznabCaps(config, { ...options, forceRefresh: true });
-      if (supportedParams) {
-        results[config.dedupeKey] = {
-          search: Array.from(supportedParams.search || []),
-          tvsearch: Array.from(supportedParams.tvsearch || []),
-          movie: Array.from(supportedParams.movie || []),
-        };
-      }
+      supportedParams = await fetchNewznabCaps(config, { ...options, forceRefresh: true });
     } catch (error) {
-      console.warn(`[NEWZNAB][CAPS] Failed to fetch caps for ${config.displayName || config.dedupeKey}, using defaults:`, error?.message || error);
-      const defaults = getDefaultCaps();
-      results[config.dedupeKey] = {
-        search: Array.from(defaults.search),
-        tvsearch: Array.from(defaults.tvsearch),
-        movie: Array.from(defaults.movie),
-      };
+      console.warn(`[NEWZNAB][CAPS] Failed to fetch caps for ${config.displayName || config.dedupeKey}, keeping what is known:`, error?.message || error);
+      supportedParams = newznabCapsCache.get(config.dedupeKey)?.supportedParams || getDefaultCaps();
     }
+    if (!supportedParams) return;
+    // The searches read this map, the caller stores the result.
+    newznabCapsCache.set(config.dedupeKey, { supportedParams, fetchedAt: Date.now() });
+    results[config.dedupeKey] = {
+      search: Array.from(supportedParams.search || []),
+      tvsearch: Array.from(supportedParams.tvsearch || []),
+      movie: Array.from(supportedParams.movie || []),
+    };
   }));
   return results;
 }
@@ -802,6 +799,14 @@ function isLikelyNzb(url) {
   );
 }
 
+// Most feeds give the size of the release here, some the size of the NZB file.
+const MIN_ENCLOSURE_RELEASE_BYTES = 50 * 1024 * 1024;
+
+function getEnclosureSize(enclosure) {
+  const size = Number([].concat(enclosure)[0]?.length);
+  return size >= MIN_ENCLOSURE_RELEASE_BYTES ? size : undefined;
+}
+
 function normalizeNewznabItem(item, config, { filterNzbOnly = false, useGuidLink = true } = {}) {
   if (!item) return null;
   const parsedGuid = parseGuid(item.guid || item.GUID);
@@ -834,7 +839,8 @@ function normalizeNewznabItem(item, config, { filterNzbOnly = false, useGuidLink
 
   const attrs = listAttrs(item);
   const attrMap = Object.fromEntries(attrs);
-  const sizeValue = attrMap.size || attrMap.filesize || attrMap['contentlength'] || item.size || item.Size;
+  const sizeValue = attrMap.size || attrMap.filesize || attrMap['contentlength'] || item.size || item.Size
+    || getEnclosureSize(item.enclosure);
   const publishDate = item.pubDate || item.pubdate || attrMap.pubdate || attrMap['publishdate'] || attrMap['usenetdate'];
   const title = toTrimmedString(item.title || item.Title || item.name || downloadUrl);
 

@@ -209,11 +209,14 @@
   // otherwise show the raw sentinel string, so we mask those as a password too.
   // The sentinel stays as the field's value, so an untouched save round-trips it
   // back to the real value (the server swaps the sentinel for the stored value).
-  const MASK_SENTINEL = String.fromCharCode(0x200b) + "__MASKED_CREDENTIAL__" + String.fromCharCode(0x200b);
+  // An indexer row's sentinel also says which saved value it stands for, so the
+  // row keeps its own key when rows are removed or moved.
+  const MASK_PATTERN = /^\u200b__MASKED_CREDENTIAL__(:[0-9a-f]+)?\u200b$/;
+  const isMaskedValue = (value) => MASK_PATTERN.test(String(value ?? ''));
 
   function applyMaskedDisplay(element, value) {
     if (!element) return;
-    const isMasked = value === MASK_SENTINEL;
+    const isMasked = isMaskedValue(value);
     if (isMasked && (element.type === 'text' || element.type === 'url')) {
       if (!element.dataset.maskedOrigType) element.dataset.maskedOrigType = element.type;
       element.type = 'password';
@@ -895,9 +898,29 @@
     if (endpointInput) {
       endpointInput.addEventListener('input', () => refreshRowApiKeyLink(row));
       endpointInput.addEventListener('blur', () => refreshRowApiKeyLink(row));
+      endpointInput.addEventListener('change', () => forgetKeyOfOtherIndexer(row));
     }
 
     return row;
+  }
+
+  // "https://api.example.com/api" and "example.com" are the same indexer.
+  function endpointDomain(endpoint) {
+    const host = String(endpoint || '').trim().toLowerCase().replace(/^[a-z]+:\/\//, '').split(/[/:?#]/)[0];
+    return host.split('.').slice(-2).join('.');
+  }
+
+  // A saved key belongs to the indexer it was entered for. When the row gets
+  // another indexer's address, ask for that one's key instead of sending it the old one.
+  function forgetKeyOfOtherIndexer(row) {
+    const domain = endpointDomain(row.querySelector('[data-field="ENDPOINT"]')?.value);
+    if (!domain) return;
+    const keyInput = row.querySelector('[data-field="API_KEY"]');
+    if (row.dataset.keyDomain && row.dataset.keyDomain !== domain && keyInput && isMaskedValue(keyInput.value)) {
+      keyInput.value = '';
+      setRowStatus(row, 'New address: enter the API key of this indexer.', true);
+    }
+    row.dataset.keyDomain = domain;
   }
 
   function addNewznabRow(initialValues = {}, options = {}) {
@@ -916,6 +939,7 @@
     }
     refreshNewznabFieldNames();
     applyNewznabRowValues(row, initialValues);
+    row.dataset.keyDomain = endpointDomain(initialValues.ENDPOINT);
     // Auto-open Advanced settings if any UA or proxy override is set
     const advancedDetails = row.querySelector('details.advanced-settings');
     if (advancedDetails) {
@@ -1195,6 +1219,7 @@
       const data = await apiRequest('/admin/api/config');
       const values = data.values || {};
       lastGlobalValues = values; // cached so profile mode can show inherited defaults
+      globalFormValues = null;
       loadedSortMode = (values.NZB_SORT_MODE || 'quality_then_size').toString().trim().toLowerCase();
       setAvailableNewznabPresets(data?.newznabPresets || []);
       defaultUserAgents = data?.defaultUserAgents || {};
@@ -1847,6 +1872,7 @@
         method: 'POST',
         body: JSON.stringify({ values }),
       });
+      lastGlobalValues = { ...lastGlobalValues, ...values };
       const manifestUrl = result?.manifestUrl || currentManifestUrl || '';
       if (manifestUrl) updateManifestLink(manifestUrl);
       const portChanged = Boolean(result?.portChanged);
@@ -1875,6 +1901,7 @@
   // with an Inherit/Override toggle; saves via POST /profiles).
   let profileOverrideMap = {};   // suffix -> global env key (= form field name)
   let lastGlobalValues = {};     // cached global config, to show inherited defaults + restore
+  let globalFormValues = null;   // what the Default form held when a profile was opened
   let knownProfiles = [];
 
   const profileTabs = document.getElementById('profileTabs');
@@ -2027,13 +2054,15 @@
       s.querySelectorAll('input[name], select[name], textarea[name], button').forEach((el) => { el.disabled = false; });
     });
     showOverrideToggles(false);
-    populateForm(lastGlobalValues);
+    populateForm({ ...lastGlobalValues, ...globalFormValues });
+    globalFormValues = null;
     refreshFormBuilders();
     syncProfileAddonNamePlaceholder();
     if (saveButton) saveButton.textContent = 'Save Changes';
   }
 
   function enterProfileMode(profile, isNew) {
+    if (currentProfileSlug === null) globalFormValues = collectFormValues();
     currentProfileSlug = isNew ? '__new__' : profile.slug;
     syncSwitcherToCurrent();
     ensureOverrideToggles();

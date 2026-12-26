@@ -51,6 +51,8 @@ const backgroundSessions = new Map();
  * @param {string} nzbdavOptions.category - NZBDav category (Movies/Tv)
  * @param {object} [nzbdavOptions.requestedEpisode] - Episode info for series
  * @param {function} [nzbdavOptions.onDecision] - Called for each triage decision: (downloadUrl, decision) => void
+ * @param {Map<string, number>} [nzbdavOptions.grabLimits] - Indexer token → how many of its NZBs this session may download
+ * @param {function} [nzbdavOptions.getIndexerKey] - (candidate) => indexer token
  * @returns {BackgroundTriageSession}
  */
 function start(contentKey, candidates, triageOptions, nzbdavOptions = {}) {
@@ -127,6 +129,10 @@ class BackgroundTriageSession {
     // Batch sizing
     this.batchSize = nzbdavOptions.initialBatchSize || 6;
     this.maxEvaluate = nzbdavOptions.maxEvaluate || DEFAULT_MAX_EVALUATE;
+
+    // Shared by all batches, so that a title never costs an indexer more grabs.
+    this.grabLimits = nzbdavOptions.grabLimits || new Map();
+    this.grabs = new Map(); // indexer token → NZBs taken from it so far
 
     // Triage results
     this.decisions = new Map(); // downloadUrl → decision
@@ -411,6 +417,13 @@ class BackgroundTriageSession {
   }
 
   /**
+   * The mount of a release that was ready is gone. See AutoAdvanceSession.markGone.
+   */
+  markGone(downloadUrl) {
+    this.autoAdvanceSession?.markGone(downloadUrl);
+  }
+
+  /**
    * Get current triage progress.
    */
   getProgress() {
@@ -650,6 +663,7 @@ class BackgroundTriageSession {
       }
       // Skip if already in this batch
       if (batchUrls.has(candidate.downloadUrl)) continue;
+      if (!this._takeGrab(candidate)) continue;
 
       batch.push(candidate);
       batchUrls.add(candidate.downloadUrl);
@@ -671,6 +685,17 @@ class BackgroundTriageSession {
     }
 
     return batch;
+  }
+
+  // Counts an NZB against the grab limit of its indexer. False: the limit is reached.
+  _takeGrab(candidate) {
+    const indexer = this.nzbdavOptions.getIndexerKey?.(candidate);
+    const limit = this.grabLimits.get(indexer);
+    if (!limit) return true;
+    const taken = this.grabs.get(indexer) || 0;
+    if (taken >= limit) return false;
+    this.grabs.set(indexer, taken + 1);
+    return true;
   }
 
   /**

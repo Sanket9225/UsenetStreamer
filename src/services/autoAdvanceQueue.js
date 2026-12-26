@@ -95,6 +95,7 @@ class AutoAdvanceSession extends EventEmitter {
     this.readyQueue = [];         // Ordered list of downloadUrls that are ready (queued to NZBDav)
     this.failedUrls = new Set();  // URLs that have been marked failed
     this.processing = new Set();  // URLs currently being queued to NZBDav
+    this.addedAgain = new Set();  // URLs whose mount disappeared and that were added a second time
     this.closed = false;
     this.createdAt = Date.now();
     this.activated = false;       // nothing queued until activated
@@ -226,6 +227,23 @@ class AutoAdvanceSession extends EventEmitter {
       }
       this._fillPipeline();
     }
+  }
+
+  /**
+   * The mount of a ready release no longer exists, for example because it was
+   * removed from Infinidysk. It may be picked again once, which adds it again.
+   */
+  markGone(downloadUrl) {
+    if (this.addedAgain.has(downloadUrl)) {
+      this.markFailed(downloadUrl);
+      return;
+    }
+    if (this.slots.get(downloadUrl)?.status !== 'ready') return;
+    this.addedAgain.add(downloadUrl);
+    this.slots.delete(downloadUrl);
+    this.readyQueue = this.readyQueue.filter((url) => url !== downloadUrl);
+    this.attemptedCount = Math.max(0, this.attemptedCount - 1);
+    if (this.activated) this._fillPipeline();
   }
 
   /**

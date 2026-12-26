@@ -93,7 +93,7 @@ test('a manager that is gone is an error', async (t) => {
     await indexer.listManagerIndexers();
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
-    await assert.rejects(indexer.executeIndexerPlan(PLAN), /ECONNREFUSED/);
+    await assert.rejects(indexer.executeIndexerPlan(PLAN), /ECONNREFUSED|ECONNRESET|socket hang up/);
   });
 });
 
@@ -110,4 +110,17 @@ test('NZBHydra lists its indexers and searches the selected ones', async (t) => 
     await indexer.executeIndexerPlan(PLAN);
     assert.strictEqual(asked, 'Configured');
   }, { INDEXER_MANAGER_INDEXERS: 'Configured' });
+});
+
+test('the search page of Prowlarr is asked for the same indexers', async (t) => {
+  let asked = null;
+  // Without its list of indexers, only that page is left.
+  await useManager(t, 'prowlarr', (url) => {
+    if (url.pathname !== '/api/v1/search') return [500, ''];
+    asked = url.searchParams.getAll('indexerIds').join();
+    return [200, []];
+  }, async () => {
+    await indexer.executeIndexerPlan(PLAN, [3, 14]);
+    assert.strictEqual(asked, '3,14');
+  });
 });

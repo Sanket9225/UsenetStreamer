@@ -71,15 +71,16 @@ function rar4(entries) {
 }
 
 // --- 7z with one packed stream per file ---
-function sevenZip(entries) {
+// `claimed`: the number of files it says it has.
+function sevenZip(entries, { claimed = entries.length } = {}) {
   const num = (value) => (value < 0x80 ? Buffer.from([value]) : Buffer.concat([Buffer.from([0xFF]), u64(value)]));
   const files = entries.map(({ name, data = video(), coder = 'copy' }) => ({ name, data, coder }));
   const coders = { copy: '0100', lzma: '23030101055D00000001' };
   const names = Buffer.concat([Buffer.from([0]), ...files.map(({ name }) => Buffer.from(`${name}\0`, 'utf16le'))]);
   const header = Buffer.concat([
     Buffer.from([0x01, 0x04]),
-    Buffer.from([0x06, 0x00]), num(files.length), Buffer.from([0x09]), ...files.map(({ data }) => num(data.length)), Buffer.from([0]),
-    Buffer.from([0x07, 0x0B]), num(files.length), Buffer.from([0]),
+    Buffer.from([0x06, 0x00]), num(claimed), Buffer.from([0x09]), ...files.map(({ data }) => num(data.length)), Buffer.from([0]),
+    Buffer.from([0x07, 0x0B]), num(claimed), Buffer.from([0]),
     ...files.map(({ coder }) => Buffer.concat([Buffer.from([1]), Buffer.from(coders[coder], 'hex')])),
     Buffer.from([0x0C]), ...files.map(({ data }) => num(data.length)), Buffer.from([0]),
     Buffer.from([0]),
@@ -121,6 +122,8 @@ const escapeXml = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 class Usenet {
   constructor() {
     this.articles = new Map();
+    this.sockets = new Set(); // open connections
+    this.stalls = false; // start sending an article, and never finish
     this.server = net.createServer((socket) => this.serve(socket));
   }
 
@@ -138,6 +141,8 @@ class Usenet {
   }
 
   serve(socket) {
+    this.sockets.add(socket);
+    socket.on('close', () => this.sockets.delete(socket));
     socket.on('error', () => {});
     socket.write('200 ready\r\n');
     let pending = '';
@@ -150,9 +155,13 @@ class Usenet {
         const article = this.articles.get(argument.replace(/[<>]/g, ''));
         switch (command.toUpperCase()) {
           case 'AUTHINFO': socket.write(/user/i.test(argument) ? '381 more\r\n' : '281 ok\r\n'); break;
-          case 'QUIT': socket.end('205 bye\r\n'); break;
+          case 'QUIT': if (!this.stalls) socket.end('205 bye\r\n'); break;
           case 'STAT': socket.write(article ? `223 0 ${argument}\r\n` : '430 no such article\r\n'); break;
           case 'BODY':
+            if (this.stalls) {
+              socket.write(`222 0 ${argument}\r\nhalf`);
+              break;
+            }
             socket.write(article ? Buffer.concat([Buffer.from(`222 0 ${argument}\r\n`), article, Buffer.from('.\r\n')]) : '430 no such article\r\n');
             break;
           default: socket.write('200 ok\r\n');

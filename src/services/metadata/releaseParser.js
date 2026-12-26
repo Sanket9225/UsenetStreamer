@@ -311,8 +311,8 @@ function parseReleaseMetadata(title) {
   const qualityScore = QUALITY_SCORE_MAP[String(resolution || '').toLowerCase()] || 0;
   const parsedTitle = parsed.title || null;
   const parsedYear = parsed.year ? parseInt(parsed.year, 10) || null : null;
-  const parsedSeason = Array.isArray(parsed.seasons) ? parsed.seasons[0] || null : null;
-  const parsedEpisode = Array.isArray(parsed.episodes) ? parsed.episodes[0] || null : null;
+  const parsedSeason = Array.isArray(parsed.seasons) ? parsed.seasons[0] ?? null : null;
+  const parsedEpisode = Array.isArray(parsed.episodes) ? parsed.episodes[0] ?? null : null;
   let parsedTitleDisplay = parsedTitle;
   if (parsedTitle) {
     if (Number.isFinite(parsedSeason) && Number.isFinite(parsedEpisode)) {

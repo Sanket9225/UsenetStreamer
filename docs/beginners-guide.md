@@ -67,7 +67,7 @@ services:
     container_name: infinidysk
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       PUID: 1000
       PGID: 1000
@@ -82,7 +82,7 @@ services:
     depends_on:
       - infinidysk
     ports:
-      - "7000:7000"
+      - "127.0.0.1:7000:7000"
     environment:
       ADDON_SHARED_SECRET: Enter-some-random-string-here-as-token
       ADDON_BASE_URL: https://your-duckdns-subdomain.duckdns.org/
@@ -93,6 +93,7 @@ services:
       - ./usenetstreamer-config:/data/config
 
 # Notes:
+# - `127.0.0.1:` keeps both pages off the public internet. On a server at home, write "3000:3000" and "7000:7000" to open them from other devices on your network.
 # - Keep `ADDON_BASE_URL` secret-free; the addon adds the stream token to the manifest URL by itself.
 # - The `NZBDAV_*` names come from NZBDav, the predecessor of Infinidysk.
 # - All API keys, Easynews credentials, and direct Newznab endpoints can be entered later via the admin dashboard.
@@ -107,13 +108,19 @@ docker compose pull
 docker compose up -d
 ```
 
-Visit the services:
+You are about to enter passwords and API keys, so open the pages through SSH, which encrypts everything. Run this **on your own computer** and leave the window open (in MobaXterm: **Tunneling → New SSH tunnel**, once for each port):
 
-- `http://your-vps-ip:3000` – set up Infinidysk:
-  - Create the admin account right away. Until you do, anyone who finds the page can create it.
+```bash
+ssh -L 3000:localhost:3000 -L 7000:localhost:7000 root@your-vps-ip
+```
+
+Then visit the services in your browser:
+
+- `http://localhost:3000` – set up Infinidysk:
+  - Create the admin account.
   - Add your Usenet provider.
   - Note the API key (**Settings → Automation → Download client → Connection**) and the WebDAV username and password (**Settings → Platform → WebDAV**).
-- `http://your-vps-ip:7000/<ADDON_SHARED_SECRET>/admin/` – log in and:
+- `http://localhost:7000/<ADDON_SHARED_SECRET>/admin/` – log in and:
   - Paste the Infinidysk API key and WebDAV login, then test the connection.
   - Either enter Easynews credentials or add direct Newznab endpoints via the built-in presets.
   - Optional: if you still run Prowlarr/NZBHydra somewhere, fill in its URL/API key and toggle whichever indexers you want shared.
@@ -124,14 +131,12 @@ Visit the services:
 sudo ufw allow 22/tcp
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
-sudo ufw allow 3000/tcp
-sudo ufw allow 7000/tcp
 sudo ufw enable
 ```
 
-If you expose Prowlarr/NZBHydra on the same box, also allow `9696/tcp`.
+Ports 3000 and 7000 stay closed: Stremio reaches the addon through HTTPS on port 443. Prowlarr/NZBHydra on the same box does not need an open port either, use the SSH tunnel for it.
 
-**Important:** your cloud provider usually has its own firewall. Log into your VPS dashboard and add inbound rules for ports `80`, `443`, `7000`, `3000`, and `22` (TCP)—plus `9696` if you chose to publish a manager. On Oracle/Vultr/AWS you’ll find this under “Security List,” “Firewall,” or “VPC security group.” If you skip this step, nothing outside the VPS will reach your services even though UFW allows them.
+**Important:** your cloud provider usually has its own firewall. Log into your VPS dashboard and add inbound rules for ports `80`, `443`, and `22` (TCP). On Oracle/Vultr/AWS you’ll find this under “Security List,” “Firewall,” or “VPC security group.” If you skip this step, nothing outside the VPS will reach your services even though UFW allows them.
 
 ## 7. Configure DuckDNS
 

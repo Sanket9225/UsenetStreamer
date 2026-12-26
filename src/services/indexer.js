@@ -119,13 +119,13 @@ function pickProwlarrIndexers(list, ids) {
   return list.filter(({ id }) => ids.includes(id));
 }
 
-function buildProwlarrSearchParams(plan) {
+function buildProwlarrSearchParams(plan, indexerIds = null) {
   return {
     limit: String(PROWLARR_SEARCH_LIMIT),
     offset: '0',
     type: plan.type,
     query: plan.query,
-    indexerIdsList: buildProwlarrIndexerIdList()
+    indexerIdsList: indexerIds || buildProwlarrIndexerIdList()
   };
 }
 
@@ -142,7 +142,7 @@ async function executeProwlarrSearch(plan, indexerIds = null) {
     list = await listManagerIndexers();
   } catch (error) {
     console.warn(`[PROWLARR] No list of indexers (${error.message}), using the search page`);
-    return { results: await executeProwlarrPageSearch(plan), errors: [] };
+    return { results: await executeProwlarrPageSearch(plan, indexerIds), errors: [] };
   }
   let indexers = indexerIds ? pickProwlarrIndexers(list, indexerIds) : [];
   if (indexers.length === 0) indexers = pickProwlarrIndexers(list, buildProwlarrIndexerIdList());
@@ -165,8 +165,8 @@ async function executeProwlarrSearch(plan, indexerIds = null) {
   };
 }
 
-async function executeProwlarrPageSearch(plan) {
-  const params = buildProwlarrSearchParams(plan);
+async function executeProwlarrPageSearch(plan, indexerIds = null) {
+  const params = buildProwlarrSearchParams(plan, indexerIds);
   const urlSearchParams = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
     if (value === undefined || value === null) return;

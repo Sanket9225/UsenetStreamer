@@ -154,17 +154,9 @@ function getNzbdavCacheStats() {
   return stats;
 }
 
-/**
- * Directly cache a stream result (e.g. from a successful auto-advance).
- * Overwrites any existing entry (including failed ones) for this key.
- */
-function cacheNzbdavStreamResult(cacheKey, data) {
-  nzbdavStreamCache.set(cacheKey, {
-    status: 'ready',
-    data,
-    lastAccessedAt: Date.now(),
-    expiresAt: NZBDAV_CACHE_TTL_MS > 0 ? Date.now() + NZBDAV_CACHE_TTL_MS : null,
-  });
+// The mount an entry points at no longer exists.
+function forgetNzbdavStream(cacheKey) {
+  nzbdavStreamCache.delete(cacheKey);
 }
 
 module.exports = {
@@ -172,7 +164,7 @@ module.exports = {
   clearNzbdavStreamCache,
   getCachedNzbdavStream,
   getOrCreateNzbdavStream,
-  cacheNzbdavStreamResult,
+  forgetNzbdavStream,
   buildNzbdavCacheKey,
   getNzbdavCacheStats,
   reloadNzbdavCacheConfig,

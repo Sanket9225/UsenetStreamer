@@ -54,6 +54,12 @@ function createSmartPlayRecovery({ listStreams, getSession, decodeParams }) {
   return {
     getTarget,
     forgetTarget: (contentKey) => targets.delete(contentKey),
+    // Targets picked with settings that have changed. A profile's keys end in its name.
+    forgetTargets(profileName = null) {
+      for (const contentKey of targets.keys()) {
+        if (!profileName || contentKey.endsWith(`:${profileName}`)) targets.delete(contentKey);
+      }
+    },
     isRunning: (contentKey) => running.has(contentKey),
 
     // Players open a link several times at once: they all wait for one rebuild.

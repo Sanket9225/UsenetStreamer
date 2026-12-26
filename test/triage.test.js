@@ -6,6 +6,7 @@ const { triageAndRank } = require('../src/services/triage/runner');
 const { closeSharedNntpPool } = require('../src/services/triage');
 
 const MOVIE = 'Mock.Movie.2024.1080p.mkv';
+const SUBTITLES = { name: 'subs.rar', data: rar5([{ name: 'a.srt', data: Buffer.alloc(90) }]) };
 let usenet;
 
 before(async () => { usenet = await new Usenet().listen(); });
@@ -62,6 +63,14 @@ const cases = {
   'a plain video whose NZB skips an article': [[{ name: MOVIE, data: video(ARTICLE_BYTES * 9), unlisted: [5] }], 'blocked: missing-articles'],
   'a plain disc image': [[{ name: 'movie.iso' }], 'blocked: rar-iso-image'],
   'a book': [[{ name: 'book.pdf' }], 'blocked: rar-no-video'],
+
+  // The archive says nothing about the video, and the video nothing about the archive.
+  'a plain video next to a subtitle archive': [[{ name: MOVIE }, SUBTITLES], 'verified'],
+  'a broken plain video next to a subtitle archive': [[{ name: MOVIE, missing: [1] }, SUBTITLES], 'blocked: missing-articles'],
+  'the end of the video is missing next to a subtitle archive': [
+    [{ name: MOVIE, data: video(ARTICLE_BYTES * 40), missing: [40] }, SUBTITLES], 'blocked: missing-articles',
+  ],
+  'a 7z that claims billions of files': [[{ name: 'a.7z', data: sevenZip([{ name: MOVIE }], { claimed: 2 ** 40 }) }], 'unverified_7z'],
 
   'an archive without its first article': [[{ name: 'a.rar', data: rar5([{ name: MOVIE }]), missing: [1] }], 'blocked: missing-articles'],
   'a volume that the NZB leaves out': [
