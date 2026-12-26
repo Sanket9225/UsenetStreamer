@@ -319,9 +319,10 @@ function valueForCriterion(criterion, stream, context = {}) {
     case 'age': {
       // Returns the age in ms (older = larger value). With direction `desc`
       // (multiplier -1) older items sort first; with `asc`, newer first.
-      // Users flip via the direction toggle.
+      // Users flip via the direction toggle. NaN keeps streams without a date
+      // last in both directions.
       const ageMs = getStreamAgeMs(stream);
-      return ageMs ?? 0;
+      return ageMs ?? NaN;
     }
 
     case 'files': {

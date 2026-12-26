@@ -64,6 +64,15 @@ function clearStreamResponseCache(reason = 'manual') {
   streamCacheBytes = 0;
 }
 
+// Keys are the JSON that buildStreamCacheKey() makes.
+function clearStreamCacheForProfile(profileName) {
+  for (const [key, entry] of streamResponseCache) {
+    if (JSON.parse(key).profile !== profileName) continue;
+    streamResponseCache.delete(key);
+    streamCacheBytes -= entry.size;
+  }
+}
+
 function getStreamCacheEntry(cacheKey) {
   if (!cacheKey || STREAM_CACHE_MAX_ENTRIES <= 0) return null;
   cleanupStreamCache();
@@ -124,6 +133,7 @@ function getStreamCacheStats() {
 module.exports = {
   cleanupStreamCache,
   clearStreamResponseCache,
+  clearStreamCacheForProfile,
   getStreamCacheEntry,
   setStreamCacheEntry,
   updateStreamCacheMeta,

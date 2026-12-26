@@ -1,9 +1,6 @@
 const axios = require('axios');
 const { triageNzbs } = require('./index');
-const { getDefaultDownloadUserAgent } = require('../../utils/userAgent');
-const { getDownloadUserAgentForIndexer, getProxyForIndexer } = require('../newznab');
-const { getManagerProxy } = require('../indexer');
-const { proxiedGet } = require('../../utils/proxyAgent');
+const { resolveDownloadRoute, fetchNzb } = require('../downloadRoute');
 const diskNzbCache = require('../../cache/diskNzbCache');
 
 const DEFAULT_TIME_BUDGET_MS = 40000;
@@ -135,7 +132,9 @@ function summarizeDecision(decision) {
 
   let status = 'blocked';
   if (decision?.decision === 'accept' && blockers.length === 0) {
-    const positiveFinding = archiveFindings.some((finding) => {
+    // An archive nobody could look into stays unverified, even when its articles exist.
+    const archiveUnproven = warnings.includes('rar-m0-unverified');
+    const positiveFinding = !archiveUnproven && archiveFindings.some((finding) => {
       const label = String(finding?.status || '').toLowerCase();
       return label === 'rar-stored' || label === 'sevenzip-stored' || label === 'segment-ok';
     });
@@ -362,32 +361,22 @@ async function triageAndRank(nzbResults, options = {}) {
             abortController.abort();
           }, downloadTimeoutMs);
 
-          const downloadUa = getDownloadUserAgentForIndexer(candidate.indexerId || candidate.indexerName)
-            || getDefaultDownloadUserAgent();
-          // Same proxy resolution as the NZBDav grab: matched Direct Newznab
-          // indexer uses its own proxy (null vs '' matters), non-match is
-          // manager-origin and uses the manager proxy.
-          const rowProxy = getProxyForIndexer(candidate.indexerId || candidate.indexerName);
-          const resolvedProxy = rowProxy === null ? getManagerProxy() : rowProxy;
+          const route = resolveDownloadRoute({
+            indexerId: candidate.indexerId || candidate.indexerName,
+            downloadUrl,
+          });
           const dlConfig = {
             responseType: 'text',
             timeout: downloadTimeoutMs,
             signal: abortController.signal,
             headers: {
               Accept: 'application/x-nzb,text/xml;q=0.9,*/*;q=0.8',
-              'User-Agent': downloadUa,
+              'User-Agent': route.userAgent,
             },
             transitional: { silentJSONParsing: true, forcedJSONParsing: false },
             proxy: false,
           };
-          // Proxy configured => follow redirects manually, re-evaluating the
-          // proxy per hop (a manager 301 to the real indexer must ride the
-          // proxy, not leak direct); fail-closed on a bad proxy. No proxy =>
-          // normal auto-follow.
-          const response = await (resolvedProxy
-            ? proxiedGet(downloadUrl, resolvedProxy, dlConfig)
-            : axios.get(downloadUrl, dlConfig)
-          ).finally(() => {
+          const response = await fetchNzb(downloadUrl, route, dlConfig).finally(() => {
             clearTimeout(hardTimeoutTimer);
           });
           if (typeof response.data !== 'string' || response.data.length === 0) {
@@ -450,7 +439,7 @@ async function triageAndRank(nzbResults, options = {}) {
           timeoutError.code = TIMEOUT_ERROR_CODE;
           throw timeoutError;
         }
-        return withTimeout(triageNzbs([nzbPayload], triageConfig), remaining);
+        return withTimeout(triageNzbs([nzbPayload], { ...triageConfig, releaseTitle: candidate.title }), remaining);
       };
 
       try {

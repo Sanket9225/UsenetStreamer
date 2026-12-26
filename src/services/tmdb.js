@@ -10,6 +10,11 @@ const TMDB_RETRY_COUNT = 2;
 const TMDB_RETRY_DELAY_MS = 500;
 const RETRYABLE_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN']);
 
+// TMDb answers on both names. Some networks, in India for example, cut
+// connections to the first one, so a failed attempt moves on to the other.
+const TMDB_HOSTS = ['api.themoviedb.org', 'api.tmdb.org'];
+let tmdbHostIndex = 0;
+
 // Configuration (reloaded from process.env)
 let TMDB_ENABLED = false;
 let TMDB_API_KEY = '';
@@ -188,12 +193,12 @@ async function tmdbRequest(endpoint, params = {}) {
     throw new Error('TMDb API key not configured');
   }
 
-  const url = `https://api.themoviedb.org/3${endpoint}`;
   let lastError = null;
 
   for (let attempt = 0; attempt <= TMDB_RETRY_COUNT; attempt++) {
+    const hostIndex = tmdbHostIndex;
     try {
-      const response = await axios.get(url, {
+      const response = await axios.get(`https://${TMDB_HOSTS[hostIndex]}/3${endpoint}`, {
         params,
         headers: {
           'Authorization': `Bearer ${TMDB_API_KEY}`,
@@ -219,9 +224,10 @@ async function tmdbRequest(endpoint, params = {}) {
       lastError = error;
       const code = error?.code || '';
       const isRetryable = RETRYABLE_CODES.has(code) || /ECONNRESET|ETIMEDOUT|socket hang up/i.test(error?.message || '');
-      if (!isRetryable || attempt >= TMDB_RETRY_COUNT) {
-        throw error;
-      }
+      if (!isRetryable) throw error;
+      // Requests run side by side: only the first to fail switches the host.
+      if (tmdbHostIndex === hostIndex) tmdbHostIndex = (hostIndex + 1) % TMDB_HOSTS.length;
+      if (attempt >= TMDB_RETRY_COUNT) throw error;
       // Linear delay before retry
       await new Promise((resolve) => setTimeout(resolve, TMDB_RETRY_DELAY_MS));
     }
@@ -493,13 +499,45 @@ async function searchByTitle({ title, type, year = null }) {
 }
 
 /**
+ * Runtimes of one season. TMDb leaves a show's own `episode_run_time` empty for
+ * nearly every series, but the episodes have theirs.
+ * @returns {Promise<Map<number, number>|null>} minutes by episode number
+ */
+async function getSeasonRuntimes(tmdbId, seasonNumber) {
+  const cacheKey = `season-runtimes:${tmdbId}:${seasonNumber}`;
+  const cached = getFromCache(cacheKey);
+  if (cached) return cached;
+
+  const data = await tmdbRequest(`/tv/${tmdbId}/season/${seasonNumber}`);
+  const episodes = new Map();
+  (data?.episodes || []).forEach(({ episode_number: number, runtime }) => {
+    if (Number.isFinite(runtime) && runtime > 0) episodes.set(number, runtime);
+  });
+  const result = episodes.size > 0 ? episodes : null;
+  setInCache(cacheKey, result);
+  return result;
+}
+
+// Minutes of the requested episode and of its season. An episode TMDb has no
+// runtime for yet gets the median of its season.
+function summarizeSeasonRuntimes(episodes, episodeNumber) {
+  if (!episodes) return {};
+  const sorted = [...episodes.values()].sort((a, b) => a - b);
+  return {
+    runtimeMinutes: episodes.get(episodeNumber) ?? sorted[Math.floor(sorted.length / 2)],
+    seasonRuntimeMinutes: sorted.reduce((sum, minutes) => sum + minutes, 0),
+  };
+}
+
+/**
  * Get multiple localized titles for search from TMDb
  * @param {object} options
  * @param {string} options.imdbId - IMDb ID
  * @param {string} options.type - 'movie' or 'series'
+ * @param {{season: number, episode: number}} [options.requestedEpisode]
  * @returns {Promise<object>} - { tmdbId, mediaType, originalTitle, titles: [{language, title, year}], year }
  */
-async function getMetadataAndTitles({ imdbId, tmdbId, type }) {
+async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = null }) {
   if (!isConfigured()) {
     return null;
   }
@@ -549,6 +587,14 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type }) {
     console.log(`[TMDB] Using TMDb ID ${resolvedTmdbId} (${mediaType}), original: "${originalTitle}" [${originalLanguage}], year: ${releaseYear}`);
   }
 
+  // Runs next to the title requests below, so it adds no waiting time.
+  const seasonRuntimesPromise = mediaType === 'tv' && Number.isFinite(requestedEpisode?.season)
+    ? getSeasonRuntimes(resolvedTmdbId, requestedEpisode.season).catch((error) => {
+      console.warn(`[TMDB] Season runtime lookup failed for ${resolvedTmdbId}:`, error.message);
+      return null;
+    })
+    : null;
+
   // Ensure runtime is fetched even on the IMDb-resolution path. findByExternalId
   // doesn't return runtime; a single getDetails(en-US) backfills it. The else
   // branch above already called getDetails so this is a cache hit there.
@@ -562,10 +608,6 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type }) {
       console.warn(`[TMDB] Runtime backfill failed for ${resolvedTmdbId}:`, error.message);
     }
   }
-  if (runtimeMinutes) {
-    console.log(`[TMDB] Runtime for ${resolvedTmdbId}: ${runtimeMinutes} min`);
-  }
-
   const titles = [];
   const seenTitles = new Set();
 
@@ -656,6 +698,12 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type }) {
     console.log(`[TMDB] Added original title: "${originalTitle}"`);
   }
 
+  const seasonRuntimes = summarizeSeasonRuntimes(await seasonRuntimesPromise, requestedEpisode?.episode);
+  runtimeMinutes = seasonRuntimes.runtimeMinutes ?? runtimeMinutes;
+  if (runtimeMinutes) {
+    console.log(`[TMDB] Runtime for ${resolvedTmdbId}: ${runtimeMinutes} min`);
+  }
+
   return {
     tmdbId: resolvedTmdbId,
     mediaType,
@@ -663,6 +711,7 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type }) {
     originalLanguage,
     year: releaseYear,
     runtimeMinutes,
+    seasonRuntimeMinutes: seasonRuntimes.seasonRuntimeMinutes ?? null,
     titles,
   };
 }
@@ -806,6 +855,7 @@ function clearCache() {
 }
 
 module.exports = {
+  TMDB_HOSTS,
   reloadConfig,
   isConfigured,
   getConfig,

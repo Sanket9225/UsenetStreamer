@@ -340,6 +340,18 @@ function loadCapsCacheFromEnv() {
   }
 }
 
+// For every request to an indexer: some refuse the HTTP library's own headers.
+function buildRequestHeaders(config) {
+  return {
+    'User-Agent': config.searchUserAgent || getDefaultSearchUserAgent(),
+    // Match Prowlarr's .NET HttpClient (AutomaticDecompression = GZip|Deflate)
+    // rather than axios's default "gzip, compress, deflate, br" + JSON Accept,
+    // which would give the addon away as a Node client.
+    Accept: '*/*',
+    'Accept-Encoding': 'gzip, deflate',
+  };
+}
+
 async function fetchNewznabCaps(config, options = {}) {
   if (!config?.endpoint || !config.apiKey) return null;
   const requestUrl = config.baseUrl || `${config.endpoint}${config.apiPath}`;
@@ -349,11 +361,13 @@ async function fetchNewznabCaps(config, options = {}) {
     timeout: options.timeoutMs || 12000,
     responseType: 'text',
     validateStatus: () => true,
+    headers: buildRequestHeaders(config),
     proxy: false,
     ...(buildProxyAgents(config.proxy, requestUrl) || {}),
   });
+  const body = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
   if (response.status === 401 || response.status === 403) {
-    const protectionBlock = detectProtectionBlock(response.status, contentType, body);
+    const protectionBlock = detectProtectionBlock(response.status, response.headers?.['content-type'], body);
     if (protectionBlock) {
       throw new Error(protectionBlock);
     }
@@ -362,7 +376,6 @@ async function fetchNewznabCaps(config, options = {}) {
   if (response.status >= 400) {
     throw new Error(`HTTP ${response.status}`);
   }
-  const body = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
   const explicitError = extractErrorFromBody(body);
   if (explicitError) {
     throw new Error(explicitError);
@@ -617,6 +630,32 @@ function getProxyForIndexer(identifier) {
     // ignore — treat as no match (manager fallback)
   }
   return null;
+}
+
+const bareHost = (url) => {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^(?:www|api)\./, '');
+  } catch (_) {
+    return null;
+  }
+};
+
+/**
+ * Find the Direct Newznab indexer a download link belongs to by its host, for
+ * callers that only have the URL. Returns the dedupeKey, or null when no
+ * indexer serves that host (a manager link, for example).
+ */
+function findIndexerIdByUrl(downloadUrl) {
+  const host = bareHost(downloadUrl);
+  if (!host) return null;
+  const configs = buildIndexerConfigs(process.env, { includeEmpty: false });
+  const matches = configs.filter((config) => {
+    const indexerHost = bareHost(config.endpoint);
+    return indexerHost && (host === indexerHost || host.endsWith(`.${indexerHost}`));
+  });
+  // Two entries can share a host. Prefer one with a proxy, so that a doubtful
+  // link is never fetched directly.
+  return (matches.find((config) => config.proxy) || matches[0])?.dedupeKey || null;
 }
 
 // Seed default caps for any enabled indexer that has no cached caps
@@ -903,14 +942,7 @@ async function fetchIndexerResults(config, plan, options) {
     params,
     timeout: options.timeoutMs || DEFAULT_REQUEST_TIMEOUT_MS,
     responseType: 'text',
-    headers: {
-      'User-Agent': config.searchUserAgent || getDefaultSearchUserAgent(),
-      // Match Prowlarr's .NET HttpClient (AutomaticDecompression = GZip|Deflate)
-      // rather than axios's default "gzip, compress, deflate, br" + JSON Accept,
-      // which would give the addon away as a Node client.
-      Accept: '*/*',
-      'Accept-Encoding': 'gzip, deflate',
-    },
+    headers: buildRequestHeaders(config),
     validateStatus: () => true,
     proxy: false,
     ...(buildProxyAgents(config.proxy, requestUrl) || {}),
@@ -1085,6 +1117,7 @@ async function testNewznabCaps(config, options = {}) {
     params,
     timeout: options.timeoutMs || 12000,
     responseType: 'text',
+    headers: buildRequestHeaders(config),
     validateStatus: () => true,
     proxy: false,
     ...(buildProxyAgents(config.proxy, requestUrl) || {}),
@@ -1138,6 +1171,7 @@ module.exports = {
   filterUsableConfigs,
   getDownloadUserAgentForIndexer,
   getProxyForIndexer,
+  findIndexerIdByUrl,
   searchNewznabIndexers,
   testNewznabCaps,
   validateNewznabSearch,

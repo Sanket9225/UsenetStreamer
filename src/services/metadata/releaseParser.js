@@ -382,6 +382,8 @@ function parseReleaseMetadata(title) {
     group: parsed.group || null,
     season: parsedSeason,
     episode: parsedEpisode,
+    seasonCount: Array.isArray(parsed.seasons) ? parsed.seasons.length : 0,
+    episodeCount: Array.isArray(parsed.episodes) ? parsed.episodes.length : 0,
     year: parsedYear,
     complete: parsed.complete || false,
     proper: parsed.proper || false,

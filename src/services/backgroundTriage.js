@@ -673,6 +673,7 @@ class BackgroundTriageSession {
       title: candidate.title,
       category: this.nzbdavOptions.category,
       size: candidate.size,
+      indexerId: candidate.indexerId || null,
       triageStatus: 'verified',
     };
 
@@ -712,6 +713,15 @@ class BackgroundTriageSession {
   }
 }
 
+// A profile's sessions have its name at the end of their key.
+function closeProfileSessions(profileName) {
+  for (const [key, session] of backgroundSessions) {
+    if (!key.endsWith(`:${profileName}`)) continue;
+    session.close();
+    backgroundSessions.delete(key);
+  }
+}
+
 function closeAllSessions(reason = 'manual') {
   if (backgroundSessions.size > 0) {
     console.log(`[BG-TRIAGE] Closing all ${backgroundSessions.size} sessions (${reason})`);
@@ -727,6 +737,7 @@ module.exports = {
   getSession,
   closeSession,
   closeAllSessions,
+  closeProfileSessions,
   pruneSessions,
   BackgroundTriageSession,
 };

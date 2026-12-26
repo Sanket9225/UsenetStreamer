@@ -12,10 +12,7 @@ const cache = require('../cache');
 const diskNzbCache = require('../cache/diskNzbCache');
 const { normalizeReleaseTitle, normalizeNzbdavPath, isVideoFileName, fileMatchesEpisode, inferMimeType } = require('../utils/parsers');
 const { sleep, safeStat } = require('../utils/helpers');
-const { getDefaultDownloadUserAgent } = require('../utils/userAgent');
-const { getDownloadUserAgentForIndexer, getProxyForIndexer } = require('./newznab');
-const { getManagerProxy } = require('./indexer');
-const { proxiedGet } = require('../utils/proxyAgent');
+const { resolveDownloadRoute, fetchNzb } = require('./downloadRoute');
 
 const pipelineAsync = promisify(pipeline);
 
@@ -166,7 +163,7 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
   ensureNzbdavConfigured();
 
   if (!category) {
-    throw new Error('Missing NZBDav category');
+    throw new Error('Missing Infinidysk category');
   }
   if (!downloadUrl && !cachedEntry) {
     throw new Error('Missing NZB source');
@@ -231,23 +228,18 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
 
   // Resolve the proxy for this grab ONCE, before any download attempt, so a
   // misconfigured proxy fails the whole grab (fail-closed) instead of leaking
-  // via the addurl fallback below. A matched Direct Newznab indexer uses its
-  // own proxy (the null-vs-'' distinction from getProxyForIndexer matters: a
-  // matched-but-unproxied indexer stays direct); a non-match is manager-origin
-  // and falls back to the single manager proxy. Local/LAN targets are bypassed.
-  const rowProxy = getProxyForIndexer(indexerId);
-  const resolvedProxy = rowProxy === null ? getManagerProxy() : rowProxy;
+  // via the addurl fallback below. Local/LAN targets are bypassed.
+  const route = resolveDownloadRoute({ indexerId, downloadUrl });
 
   // Download the NZB ourselves (with SABnzbd UA to satisfy strict indexers like SceneNZB),
   // then upload via addfile. This avoids NZBDav fetching the URL with its own UA.
   console.log(`[NZBDAV] Downloading NZB for addfile upload (${jobLabelDisplay})`);
   try {
-    const downloadUa = (indexerId && getDownloadUserAgentForIndexer(indexerId)) || getDefaultDownloadUserAgent();
     const dlConfig = {
       responseType: 'arraybuffer',
       timeout: 30000,
       headers: {
-        'User-Agent': downloadUa,
+        'User-Agent': route.userAgent,
         // Look like SABnzbd fetching the NZB, not axios: generic Accept and a
         // plain gzip/deflate encoding (drops axios's "compress, br" tell).
         Accept: '*/*',
@@ -256,13 +248,7 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
       validateStatus: (status) => status < 500,
       proxy: false,
     };
-    // With a proxy configured, follow redirects MANUALLY and re-evaluate the
-    // proxy per hop: managers (esp. Prowlarr for Usenet) 301-redirect the
-    // localhost grab to the real public indexer, and axios's auto-follow would
-    // reuse the localhost (bypassed) decision and leak that hop direct.
-    const dlResponse = resolvedProxy
-      ? await proxiedGet(downloadUrl, resolvedProxy, dlConfig)
-      : await axios.get(downloadUrl, dlConfig);
+    const dlResponse = await fetchNzb(downloadUrl, route, dlConfig);
 
     if (dlResponse.status >= 400) {
       throw new Error(`NZB download returned HTTP ${dlResponse.status}`);
@@ -318,8 +304,8 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
   // network stack and CANNOT honor our proxy (and would follow any manager
   // redirect to the real indexer directly) — so when a proxy is configured for
   // this indexer, refuse addurl (fail-closed) rather than leak.
-  if (resolvedProxy) {
-    throw new Error('[NZBDAV] Proxy configured for this indexer; refusing addurl fallback (NZBDav would fetch the indexer directly, bypassing the proxy)');
+  if (route.proxy) {
+    throw new Error('[NZBDAV] Proxy configured for this indexer; refusing addurl fallback (Infinidysk would fetch the indexer directly, bypassing the proxy)');
   }
 
   console.log(`[NZBDAV] Queueing NZB via addurl for category=${category} (${jobLabelDisplay})`);
@@ -400,7 +386,7 @@ async function waitForNzbdavHistorySlot(nzoId, category) {
         return slot;
       }
       if (status === 'failed') {
-        const failMessage = slot.fail_message || slot.failMessage || slot.FailMessage || 'Unknown NZBDav error';
+        const failMessage = slot.fail_message || slot.failMessage || slot.FailMessage || 'Unknown Infinidysk error';
         const failureError = new Error(`[NZBDAV] NZB failed: ${failMessage}`);
         failureError.isNzbdavFailure = true;
         failureError.failureMessage = failMessage;
@@ -832,7 +818,7 @@ async function streamFailureVideo(req, res, failureError) {
   }
 
   const emulateHead = (req.method || 'GET').toUpperCase() === 'HEAD';
-  const failureMessage = failureError?.failureMessage || failureError?.message || 'NZBDav download failed';
+  const failureMessage = failureError?.failureMessage || failureError?.message || 'Infinidysk download failed';
 
   if (!res.headersSent) {
     res.setHeader('X-NZBDav-Failure', sanitizeHeaderValue(failureMessage));

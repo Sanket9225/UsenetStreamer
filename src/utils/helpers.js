@@ -17,6 +17,16 @@ function canonicalizeLanguage(value) {
   return LANGUAGE_SYNONYMS[s] || s;
 }
 
+// Minutes of video inside a release, or null when that is unknown.
+function estimateReleaseRuntime(metadata, { runtimeMinutes = null, seasonRuntimeMinutes = null, isSeries = false }) {
+  if (!isSeries) return runtimeMinutes;
+  const { seasonCount, episodeCount } = metadata;
+  if (episodeCount > 0) return runtimeMinutes * episodeCount;
+  if (seasonCount === 1) return seasonRuntimeMinutes;
+  if (seasonCount > 1 || metadata.complete) return null;
+  return runtimeMinutes;
+}
+
 /**
  * @param {object} result
  * @param {number} [sortIndex]
@@ -25,8 +35,11 @@ function canonicalizeLanguage(value) {
  *   for the title's original-production language. When provided and the
  *   parsed release languages include it, the stream gets an `Original`
  *   token in its inferredLanguages array so users can prefer/exclude it.
+ * @param {boolean} [context.isSeries]
+ * @param {number} [context.seasonRuntimeMinutes] - runtime of the whole requested
+ *   season, for releases that contain all of it.
  * @param {number} [context.runtimeMinutes] - TMDb runtime in minutes for the
- *   requested title. When provided and the release has a file size, we derive
+ *   requested title (one episode for series). When provided and the release has a file size, we derive
  *   bitrate as `size_bytes * 8 / (runtime_minutes * 60)` bits-per-second. NZB
  *   titles almost never carry explicit bitrate, so this calculation is the
  *   only way the Max-Bitrate filter and Bitrate sort key produce useful
@@ -63,7 +76,7 @@ function annotateNzbResult(result, sortIndex = 0, context = {}) {
   // TMDb runtime is unavailable, bitrate stays unknown and the Bitrate sort
   // key / Max-Bitrate filter simply don't apply to that stream.
   let derivedBitrate = null;
-  const runtimeMinutes = context && Number.isFinite(context.runtimeMinutes) ? context.runtimeMinutes : null;
+  const runtimeMinutes = estimateReleaseRuntime(metadata, context || {});
   const sizeBytes = Number.isFinite(result.size) ? result.size : null;
   if (runtimeMinutes && runtimeMinutes > 0 && sizeBytes && sizeBytes > 0) {
     derivedBitrate = Math.round((sizeBytes * 8) / (runtimeMinutes * 60));

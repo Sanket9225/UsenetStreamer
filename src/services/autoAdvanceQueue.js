@@ -47,7 +47,7 @@ const activeSessions = new Map();
 class AutoAdvanceSession extends EventEmitter {
   /**
    * @param {string} contentKey - Unique key for this content request
-   * @param {Array} candidates - Ordered list of NZB candidates: [{ downloadUrl, title, category, size, triageStatus }]
+   * @param {Array} candidates - Ordered list of NZB candidates: [{ downloadUrl, title, category, size, indexerId, triageStatus }]
    * @param {object} options
    * @param {function} options.queueToNzbdav - async (candidate) => { nzoId, jobName, category, viewPath, size, fileName }
    * @param {function} options.getCachedEntry - (downloadUrl) => cachedEntry | null
@@ -210,7 +210,8 @@ class AutoAdvanceSession extends EventEmitter {
     const existing = this.slots.get(downloadUrl);
     if (existing && existing.status === 'ready') return; // already ready
     this.processing.delete(downloadUrl);
-    this.slots.set(downloadUrl, { status: 'ready', data: { downloadUrl, external: true } });
+    const indexerId = this.candidates.find((c) => c.downloadUrl === downloadUrl)?.indexerId || null;
+    this.slots.set(downloadUrl, { status: 'ready', data: { downloadUrl, indexerId, external: true } });
     if (!this.readyQueue.includes(downloadUrl)) {
       this.readyQueue.push(downloadUrl);
     }
@@ -406,6 +407,15 @@ function getActiveSessionCount() {
   return activeSessions.size;
 }
 
+// A profile's sessions have its name at the end of their key.
+function closeProfileSessions(profileName) {
+  for (const [key, session] of activeSessions) {
+    if (!key.endsWith(`:${profileName}`)) continue;
+    session.close();
+    activeSessions.delete(key);
+  }
+}
+
 function closeAllSessions(reason = 'manual') {
   if (activeSessions.size > 0) {
     console.log(`[AUTO-ADVANCE] Closing all ${activeSessions.size} sessions (${reason})`);
@@ -421,6 +431,7 @@ module.exports = {
   getSession,
   closeSession,
   closeAllSessions,
+  closeProfileSessions,
   pruneExpiredSessions,
   getActiveSessionCount,
   AutoAdvanceSession,

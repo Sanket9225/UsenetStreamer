@@ -3,6 +3,17 @@ const fs = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
 const lzma = require('lzma-native');
+const {
+  CONTAINER_CHECK_BYTES,
+  createEntryScan,
+  isDiscStructurePath,
+  isIsoFileName,
+  isNonVideoMediaFile,
+  isPlayableVideoName,
+  startsLikeItsContainer,
+  IGNORED_ENTRY_RE,
+} = require('./archiveRules');
+const { SEVENZIP_SIGNATURE, inspectArchiveBuffer } = require('./rarInspector');
 const { isVideoFileName } = require('../../utils/parsers');
 const NNTPModule = require('nntp/lib/nntp');
 const NNTP = typeof NNTPModule === 'function' ? NNTPModule : NNTPModule?.NNTP;
@@ -11,16 +22,8 @@ function timingLog(event, details) {
   // console.log(`[NZB TRIAGE][TIMING] ${event}`, payload);
 }
 
-const ARCHIVE_EXTENSIONS = new Set(['.rar', '.r00', '.r01', '.r02', '.7z', '.zip']);
-const VIDEO_FILE_EXTENSIONS = ['.mkv', '.mp4', '.mov', '.avi', '.ts', '.m4v', '.mpg', '.mpeg', '.wmv', '.flv', '.webm'];
-const ISO_FILE_EXTENSIONS = ['.iso', '.m2ts', '.mts'];
-const ARCHIVE_ONLY_MIN_PARTS = 10;
-const RAR4_SIGNATURE = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00]);
-const RAR5_SIGNATURE = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00]);
-const ZIP_LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
-const ZIP_CENTRAL_DIRECTORY_SIGNATURE = 0x02014b50;
-const ZIP_END_OF_CENTRAL_DIRECTORY_SIGNATURE = 0x06054b50;
-const ARCHIVE_SAMPLE_ENTRY_LIMIT = 5;
+// ZIP is missing on purpose: the streaming server does not open it.
+const ARCHIVE_EXTENSIONS = new Set(['.rar', '.r00', '.r01', '.r02', '.7z']);
 
 const TRIAGE_ACTIVITY_TTL_MS = 5 * 60 * 1000; // 5 mins window for keep-alives
 let lastTriageActivityTs = 0;
@@ -328,11 +331,12 @@ async function triageNzbs(nzbStrings, options = {}) {
 async function analyzeSingleNzb(raw, ctx) {
   const parsed = await parseStringPromise(raw, { explicitArray: false, trim: true });
   const files = extractFiles(parsed);
+  const nzbPassword = passwordFromName(ctx.config.releaseTitle) || extractPassword(parsed);
   const blockers = new Set();
   const warnings = new Set();
   const archiveFindings = [];
   const archiveFiles = files.filter(isArchiveFile);
-  const archiveCandidates = dedupeArchiveCandidates(archiveFiles);
+  let archiveCandidates = dedupeArchiveCandidates(archiveFiles);
   const checkedSegments = new Set();
   let primaryArchive = null;
 
@@ -355,11 +359,39 @@ async function analyzeSingleNzb(raw, ctx) {
     });
   }
 
-  const hasPlayableVideo = files.some((file) => {
-    const name = file.filename || guessFilenameFromSubject(file.subject) || '';
-    return isPlayableVideoName(name);
-  });
+  const hasPlayableVideo = files.some((file) => isPlayablePost(file.filename));
 
+  // The NZB itself lacks articles or whole volumes: no provider can fill that in.
+  const incomplete = files.find((file) => file.hasGap && (isArchiveFile(file) || isPlayablePost(file.filename)));
+  const missingVolume = findMissingVolume(archiveFiles);
+  if (incomplete || missingVolume) {
+    blockers.add('missing-articles');
+    archiveFindings.push({
+      source: 'nzb-metadata',
+      filename: incomplete?.filename ?? missingVolume.filename,
+      subject: incomplete?.subject ?? null,
+      status: 'segment-missing',
+      details: incomplete ? { listedSegments: incomplete.segments.length } : { missingVolume: missingVolume.number },
+    });
+  }
+
+  // Nothing is named like an archive or a video. The names may be scrambled, so
+  // the content decides whether it is an archive.
+  if (archiveCandidates.length === 0 && !hasPlayableVideo) {
+    const post = classifyPlainPost(files);
+    if (post.status) {
+      blockers.add(post.status);
+      archiveFindings.push({
+        source: 'nzb-metadata',
+        filename: post.file?.filename ?? null,
+        subject: post.file?.subject ?? null,
+        status: post.status,
+        details: null,
+      });
+    } else if (post.volumes && ctx.nntpPool && blockers.size === 0) {
+      archiveCandidates = post.volumes;
+    }
+  }
 
   const runStatCheck = async (archive, segment) => {
     const segmentId = segment?.id;
@@ -397,49 +429,51 @@ async function analyzeSingleNzb(raw, ctx) {
     }
   };
 
+  // Reads the first article of a plain video, which has to look like one. Like
+  // Infinidysk, the caller also wants the last article: without it nothing plays.
+  const checkVideoStart = async (file) => {
+    const segmentId = file.segments[0]?.id;
+    if (!segmentId || checkedSegments.has(segmentId)) return;
+    checkedSegments.add(segmentId);
+    const finding = { source: 'nntp-stat', filename: file.filename, subject: file.subject };
+    try {
+      const start = decodeYencBuffer(await fetchSegmentBody(ctx.nntpPool, segmentId), CONTAINER_CHECK_BYTES);
+      if (startsLikeItsContainer(file.filename.replace(/\.\d{3}$/, ''), start)) {
+        archiveFindings.push({ ...finding, status: 'segment-ok', details: { segmentId } });
+      } else {
+        blockers.add('invalid-video');
+        archiveFindings.push({ ...finding, status: 'invalid-video', details: { segmentId, firstBytes: start.toString('hex', 0, 8) } });
+      }
+    } catch (err) {
+      const missing = err?.code === 'BODY_MISSING';
+      if (missing) blockers.add('missing-articles');
+      else warnings.add('body-error');
+      archiveFindings.push({
+        ...finding,
+        status: missing ? 'segment-missing' : 'segment-error',
+        details: { segmentId, message: err?.message },
+      });
+    }
+  };
+
   if (archiveCandidates.length === 0) {
     warnings.add('no-archive-candidates');
 
-    const uniqueSegments = collectUniqueSegments(files);
+    const videoFiles = files.filter((file) => isPlayablePost(file.filename));
+    const uniqueSegments = collectUniqueSegments(videoFiles.length > 0 ? videoFiles : files);
 
     if (!ctx.nntpPool) {
       if (ctx.nntpError) warnings.add(`nntp-error:${ctx.nntpError.code ?? ctx.nntpError.message}`);
       else warnings.add('nntp-disabled');
-    } else if (uniqueSegments.length > 0) {
+    } else if (uniqueSegments.length > 0 && blockers.size === 0) {
       const fallbackSampleCount = Math.max(1, Math.floor(ctx.config?.archiveSampleCount ?? 1));
-      const sampledSegments = pickRandomElements(uniqueSegments, fallbackSampleCount);
-      await Promise.all(sampledSegments.map(async ({ segmentId, file }) => {
-        try {
-          await statSegment(ctx.nntpPool, segmentId);
-          archiveFindings.push({
-            source: 'nntp-stat',
-            filename: file.filename,
-            subject: file.subject,
-            status: 'segment-ok',
-            details: { segmentId },
-          });
-        } catch (err) {
-          if (err?.code === 'STAT_MISSING' || err?.code === 430) {
-            blockers.add('missing-articles');
-            archiveFindings.push({
-              source: 'nntp-stat',
-              filename: file.filename,
-              subject: file.subject,
-              status: 'segment-missing',
-              details: { segmentId },
-            });
-          } else {
-            warnings.add('nntp-stat-error');
-            archiveFindings.push({
-              source: 'nntp-stat',
-              filename: file.filename,
-              subject: file.subject,
-              status: 'segment-error',
-              details: { segmentId, message: err?.message },
-            });
-          }
-        }
-      }));
+      const samples = pickRandomElements(uniqueSegments, fallbackSampleCount);
+      const [video] = videoFiles.length > 0 ? mainVolumes(videoFiles) : [];
+      await Promise.all([
+        video ? checkVideoStart(video) : null,
+        video ? runStatCheck(video, video.segments.at(-1)) : null,
+        ...samples.map(({ segmentId, file }) => runStatCheck(file, { id: segmentId })),
+      ]);
     }
 
     const decision = blockers.size === 0 ? 'accept' : 'reject';
@@ -475,7 +509,6 @@ async function analyzeSingleNzb(raw, ctx) {
   } else {
     const archiveWithSegments = selectArchiveForInspection(archiveCandidates);
     if (archiveWithSegments) {
-      const nzbPassword = extractPassword(parsed);
       const nntpResult = await inspectArchiveViaNntp(archiveWithSegments, ctx, files, nzbPassword);
       archiveFindings.push({
         source: 'nntp',
@@ -486,7 +519,7 @@ async function analyzeSingleNzb(raw, ctx) {
       });
       if (nntpResult.segmentId) {
         checkedSegments.add(nntpResult.segmentId);
-        if (nntpResult.status === 'rar-stored' || nntpResult.status === 'sevenzip-signature-ok') {
+        if (!['body-missing', 'body-error', 'stat-missing', 'stat-error'].includes(nntpResult.status)) {
           archiveFindings.push({
             source: 'nntp-stat',
             filename: archiveWithSegments.filename,
@@ -497,7 +530,11 @@ async function analyzeSingleNzb(raw, ctx) {
         }
       }
       primaryArchive = archiveWithSegments;
-      if (handleArchiveStatus(nntpResult.status, blockers, warnings)) {
+      const noVideoInside = nntpResult.status === 'rar-no-video' || nntpResult.status === 'sevenzip-no-video';
+      if (noVideoInside && hasPlayableVideo) {
+        // Subtitles or extras in an archive next to the video itself.
+        storedArchiveFound = true;
+      } else if (handleArchiveStatus(nntpResult.status, blockers, warnings)) {
         storedArchiveFound = true;
       }
     } else {
@@ -597,40 +634,54 @@ function extractFiles(parsedNzb) {
       const filename = guessFilenameFromSubject(subject);
       const extension = filename ? getExtension(filename) : undefined;
       const segments = normalizeSegments(file.segments?.segment);
-      return { subject, filename, extension, segments };
+      const lastNumber = segments.length > 0 ? segments[segments.length - 1].number : 0;
+      const hasGap = lastNumber > new Set(segments.map((segment) => segment.number)).size;
+      return { subject, filename, extension, segments, hasGap };
     });
 }
 
 function normalizeSegments(segmentNode) {
   const segments = Array.isArray(segmentNode) ? segmentNode : segmentNode ? [segmentNode] : [];
-  return segments.map((seg) => ({
-    number: Number(seg.$?.number ?? 0),
-    bytes: Number(seg.$?.bytes ?? 0),
-    id: seg._ ?? '',
-  }));
+  const numbers = new Set();
+  return segments
+    .map((seg) => ({
+      number: Number(seg.$?.number ?? 0),
+      bytes: Number(seg.$?.bytes ?? 0),
+      id: seg._ ?? '',
+    }))
+    // An upload that was repeated lists the same part twice: the first one counts.
+    .filter(({ number }) => !numbers.has(number) && (number === 0 || numbers.add(number)))
+    // Some NZBs list them out of order, and the archive headers are in part 1.
+    .sort((a, b) => a.number - b.number);
+}
+
+// Value of a <meta type="…">. An NZB can have several <head> blocks: indexers
+// add their own next to the one from the uploader.
+function readMeta(parsedNzb, type) {
+  const metas = [].concat(parsedNzb?.nzb?.head ?? []).flatMap((head) => head?.meta ?? []);
+  return metas.find((entry) => entry?.$?.type === type)?._ ?? null;
 }
 
 function extractTitle(parsedNzb) {
-  const meta = parsedNzb?.nzb?.head?.meta;
-  if (!meta) return null;
-  const items = Array.isArray(meta) ? meta : [meta];
-  const match = items.find((entry) => entry?.$?.type === 'title');
-  return match?._ ?? null;
+  return readMeta(parsedNzb, 'title');
 }
 
 function extractPassword(parsedNzb) {
-  const meta = parsedNzb?.nzb?.head?.meta;
-  if (!meta) return null;
-  const items = Array.isArray(meta) ? meta : [meta];
-  const match = items.find((entry) => entry?.$?.type === 'password');
-  return match?._ ?? null;
+  return readMeta(parsedNzb, 'password');
+}
+
+// SABnzbd's conventions: "Release{{password}}" and "Release password=password".
+function passwordFromName(name) {
+  const base = String(name || '').replace(/\.nzb$/i, '');
+  const match = /\{\{(.+)\}\}$/.exec(base) || /password=(.+)$/i.exec(base);
+  return match?.[1] || null;
 }
 
 function guessFilenameFromSubject(subject) {
   if (!subject) return null;
   const quoted = subject.match(/"([^"\\]+)"/);
   if (quoted) return quoted[1];
-  const explicit = subject.match(/([\w\-.\(\)\[\]]+\.(?:rar|r\d{2}|7z|par2|sfv|nfo|mkv|mp4|avi|mov|wmv))/i);
+  const explicit = subject.match(/([\w\-.\(\)\[\]]+\.(?:rar|[r-z]\d{2}|7z(?:\.\d{2,3})?|par2|sfv|nfo|mkv|mp4|avi|mov|wmv|m4v|mpe?g|webm|m2ts|ts|iso))(?![\w])/i);
   if (explicit) return explicit[1];
   return null;
 }
@@ -639,70 +690,41 @@ function isArchiveFile(file) {
   const ext = file.extension ?? getExtension(file.filename);
   if (!ext) return false;
   if (ARCHIVE_EXTENSIONS.has(ext)) return true;
-  return /^\.r\d{2}$/i.test(ext);
+  return /^\.[r-z]\d{2}$/i.test(ext);
 }
 
-function isArchiveEntryName(name) {
-  if (!name) return false;
-  const lower = name.toLowerCase();
-  return /\.r\d{2}(?:\b|$)/.test(lower)
-    || /\.part\d+\.rar/.test(lower)
-    || lower.endsWith('.rar')
-    || lower.endsWith('.7z')
-    || lower.endsWith('.zip');
+// A video posted as it is, or split into raw pieces (video.mkv.001).
+function isPlayablePost(filename) {
+  return isPlayableVideoName((filename || '').replace(/\.\d{3}$/, ''));
 }
 
-function isIsoFileName(name) {
-  if (!name) return false;
-  const lower = name.toLowerCase();
-  return ISO_FILE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+const postedSize = (file) => file.segments.reduce((sum, segment) => sum + segment.bytes, 0);
+
+// The big files of a post in volume order. Volumes of one set are about the
+// same size, so this leaves out samples and other extras.
+function mainVolumes(files) {
+  const largest = Math.max(...files.map(postedSize));
+  return files
+    .filter((file) => postedSize(file) >= largest / 2)
+    .sort((a, b) => (a.filename || a.subject).localeCompare(b.filename || b.subject, 'en', { numeric: true }));
 }
 
-function isDiscStructurePath(name) {
-  if (!name) return false;
-  const lower = name.toLowerCase().replace(/\\/g, '/');
-  // Blu-ray disc: BDMV/ directory structure
-  if (/\bbdmv\//.test(lower)) return true;
-  // DVD disc: VIDEO_TS/ directory structure
-  if (/\bvideo_ts\//.test(lower)) return true;
-  // Blu-ray/DVD root markers
-  if (lower.endsWith('.bdjo') || lower.endsWith('.clpi') || lower.endsWith('.mpls')) return true;
-  if (lower.endsWith('.bup') || lower.endsWith('.ifo') || lower.endsWith('.vob')) return true;
-  // Blu-ray STREAM clips: numbered m2ts files (e.g. 00004.m2ts, 00001.m2ts)
-  if (isBlurayStreamClip(lower)) return true;
-  return false;
-}
+// Judges a post that has neither an archive nor a video by its names: returns a
+// blocker, or the files whose content has to tell when the names say nothing.
+function classifyPlainPost(files) {
+  const named = files.filter((file) => file.filename && !IGNORED_ENTRY_RE.test(file.filename));
+  const image = named.find((file) => isIsoFileName(file.filename));
+  if (image) return { status: 'rar-iso-image', file: image };
+  const disc = named.find((file) => isDiscStructurePath(file.filename));
+  if (disc) return { status: 'rar-disc-structure', file: disc };
 
-// Detect numbered m2ts files that are Blu-ray STREAM clips (e.g. 00004.m2ts)
-// These are not standalone playable videos — Stremio cannot play them.
-const BLURAY_STREAM_CLIP_RE = /(?:^|[\/])\d{3,5}\.m2ts$/;
-function isBlurayStreamClip(name) {
-  if (!name) return false;
-  return BLURAY_STREAM_CLIP_RE.test(name.toLowerCase());
-}
-
-function isPlayableVideoName(name) {
-  if (!name) return false;
-  if (!isVideoFileName(name)) return false;
-  if (/sample|proof/i.test(name)) return false;
-  // Numbered m2ts files are Blu-ray disc clips, not playable standalone video
-  if (isBlurayStreamClip(name)) return false;
-  return true;
-}
-
-// Detect actual non-video media content (audio, ebooks, etc.) — NOT companion files.
-// Used to prevent truncated-buffer false-passes on music/audiobook releases.
-const NON_VIDEO_MEDIA_EXTENSIONS = new Set([
-  '.mp3', '.flac', '.wav', '.aac', '.ogg', '.wma', '.ape', '.opus', '.m4a', '.alac',
-  '.dsf', '.dff', '.wv',  // lossless audio
-  '.pdf', '.epub', '.mobi', '.azw3', '.cbr', '.cbz',  // ebooks/comics
-]);
-function isNonVideoMediaFile(name) {
-  if (!name) return false;
-  const lower = name.toLowerCase();
-  const dot = lower.lastIndexOf('.');
-  if (dot < 0) return false;
-  return NON_VIDEO_MEDIA_EXTENSIONS.has(lower.slice(dot));
+  const isKnownExtra = (file) => isNonVideoMediaFile(file.filename)
+    || /\.(?:zip|z\d{2}|jpe?g|png|gif|txt|srt|sub|idx|ass|m3u|cue|log|nzb|html?)$/i.test(file.filename);
+  const candidates = files.filter((file) => !file.filename || !IGNORED_ENTRY_RE.test(file.filename));
+  const [main] = [...candidates].sort((a, b) => postedSize(b) - postedSize(a));
+  if (!main) return {};
+  if (main.filename && isKnownExtra(main)) return { status: 'rar-no-video', file: main };
+  return { volumes: mainVolumes(candidates) };
 }
 
 function isSevenZipFilename(name) {
@@ -710,87 +732,6 @@ function isSevenZipFilename(name) {
   const lower = name.trim().toLowerCase();
   if (lower.endsWith('.7z')) return true;
   return /\.7z\.\d{2,3}$/.test(lower);
-}
-
-function analyzeBufferFilenames(buffer) {
-  if (!buffer || buffer.length === 0) {
-    return { nested: 0, playable: 0, discImages: 0, samples: [] };
-  }
-  const ascii = buffer.toString('latin1');
-  const filenameRegex = /[A-Za-z0-9_\-()\[\]\s]{3,120}\.[A-Za-z0-9]{2,5}(?:\.[A-Za-z0-9]{2,5})?/g;
-  const matches = ascii.match(filenameRegex) || [];
-  let nested = 0;
-  let playable = 0;
-  let discImages = 0;
-  const samples = [];
-  matches.forEach((raw) => {
-    const normalized = raw.trim().toLowerCase();
-    if (!normalized) return;
-    samples.push(normalized);
-    if (VIDEO_FILE_EXTENSIONS.some((ext) => normalized.endsWith(ext))) {
-      // Numbered m2ts files are Blu-ray disc clips, not playable video
-      if (isBlurayStreamClip(normalized)) {
-        discImages += 1;
-      } else {
-        playable += 1;
-      }
-      return;
-    }
-    if (ISO_FILE_EXTENSIONS.some((ext) => normalized.endsWith(ext))) {
-      discImages += 1;
-      return;
-    }
-    if (isArchiveEntryName(normalized)) {
-      nested += 1;
-    }
-  });
-  return { nested, playable, discImages, samples };
-}
-
-function recordSampleEntry(target, name) {
-  if (!target || !name) return;
-  if (target.includes(name)) return;
-  if (target.length >= ARCHIVE_SAMPLE_ENTRY_LIMIT) return;
-  target.push(name);
-}
-
-function applyHeuristicArchiveHints(result, buffer, context = {}) {
-  if (!buffer || buffer.length === 0) {
-    return result;
-  }
-  const statusLabel = String(result?.status || '').toLowerCase();
-  if (statusLabel.startsWith('sevenzip')) {
-    return result;
-  }
-  const hints = analyzeBufferFilenames(buffer);
-  if (hints.discImages > 0) {
-    return {
-      status: 'rar-iso-image',
-      details: {
-        ...(result.details || {}),
-        discImages: hints.discImages,
-        heuristic: true,
-        sample: hints.samples[0] || null,
-        filename: context.filename || null,
-      }
-    };
-  }
-  if (hints.nested > 0 && hints.playable === 0) {
-    const detailPatch = {
-      ...(result.details || {}),
-      nestedEntries: hints.nested,
-      heuristic: true,
-      sample: hints.samples[0] || null,
-      filename: context.filename || null,
-    };
-    if (result.status.startsWith('sevenzip')) {
-      return { status: 'sevenzip-nested-archive', details: detailPatch };
-    }
-    if (result.status === 'rar-stored') {
-      return { status: 'rar-nested-archive', details: detailPatch };
-    }
-  }
-  return result;
 }
 
 function getExtension(filename) {
@@ -855,6 +796,33 @@ function detectInconsistentRarParts(files) {
         segmentCounts: sizes,
         sample: parts.find((p) => p.segCount !== expectedSize)?.filename || null,
       };
+    }
+  }
+  return null;
+}
+
+// Finds a volume that a numbered set lacks: one it skips (part09.rar, then
+// part11.rar), or its beginning, as in a post cut out of a season pack.
+function findMissingVolume(archives) {
+  const sets = new Map();
+  archives.forEach(({ filename }) => {
+    const part = /^(.+)\.part(\d+)\.rar$/i.exec(filename || '');
+    const legacy = /^(.+)\.([r-z])(\d{2})$/i.exec(filename || '');
+    const sevenZip = /^(.+\.7z)\.(\d{3})$/i.exec(filename || '');
+    const [scheme, name, number] = part ? ['part', part[1], Number(part[2])]
+      : legacy ? ['legacy', legacy[1], (legacy[2].toLowerCase().charCodeAt(0) - 114) * 100 + Number(legacy[3])]
+        : sevenZip ? ['7z', sevenZip[1], Number(sevenZip[2])]
+          : [];
+    if (!scheme) return;
+    const key = `${scheme}:${name.toLowerCase()}`;
+    if (!sets.has(key)) sets.set(key, { filename, first: scheme === 'legacy' ? 0 : 1, numbers: new Set() });
+    sets.get(key).numbers.add(number);
+  });
+  for (const { filename, first, numbers } of sets.values()) {
+    if (numbers.size < 3) continue; // too few to tell a set from unrelated names
+    const last = Math.max(...numbers);
+    for (let number = Math.min(first, ...numbers); number < last; number += 1) {
+      if (!numbers.has(number)) return { filename, number };
     }
   }
   return null;
@@ -1000,7 +968,6 @@ async function inspectArchiveViaNntp(file, ctx, allFiles, nzbPassword) {
       //   sampleBytes: decoded.slice(0, 8).toString('hex'),
       // });
       let archiveResult = inspectArchiveBuffer(decoded, nzbPassword);
-      archiveResult = applyHeuristicArchiveHints(archiveResult, decoded, { filename: effectiveFilename });
       // If the file is named .rar/.7z but no valid archive signature was found,
       // the content is likely fully encrypted data — upgrade to a blocker.
       if (archiveResult.status === 'rar-header-not-found' && /\.(rar|7z)(?:\.|$)/i.test(effectiveFilename)) {
@@ -1012,6 +979,12 @@ async function inspectArchiveViaNntp(file, ctx, allFiles, nzbPassword) {
             firstBytes: decoded.subarray(0, 8).toString('hex'),
           },
         };
+      }
+      // A big file without a video's name is all there is: nothing would play.
+      const { truncated, size } = archiveResult.details || {};
+      if (archiveResult.status === 'rar-stored' && truncated && allFiles
+        && size > allFiles.reduce((sum, posted) => sum + postedSize(posted), 0) / 2) {
+        archiveResult = { status: 'rar-no-video', details: archiveResult.details };
       }
       // console.log('[NZB TRIAGE] Archive inspection via NNTP', {
       //   status: archiveResult.status,
@@ -1038,46 +1011,46 @@ async function inspectArchiveViaNntp(file, ctx, allFiles, nzbPassword) {
   });
 }
 
+// Sorts an inspection result into the decision. Returns true when it proves
+// that the archive can be streamed.
 function handleArchiveStatus(status, blockers, warnings) {
   switch (status) {
     case 'rar-stored':
     case 'sevenzip-stored':
       return true;
-    case 'sevenzip-signature-ok':
-      warnings.add('sevenzip-signature-ok');
-      break;
     case 'rar-compressed':
-    case 'rar-solid-encrypted':
+    case 'rar-encrypted':
     case 'rar-encrypted-headers-decrypt-fail':
     case 'rar-no-video':
     case 'rar-nested-archive':
     case 'rar-corrupt-header':
+    case 'rar-iso-image':
+    case 'rar-disc-structure':
+    case 'rar-inconsistent-parts':
+    case 'rar-no-signature':
     case 'sevenzip-nested-archive':
     case 'sevenzip-unsupported':
     case 'sevenzip-encrypted':
-    case 'rar-iso-image':
-    case 'rar-disc-structure':
-    case 'rar-insufficient-data':
-    case 'rar-inconsistent-parts':
-    case 'rar-no-signature':
+    case 'sevenzip-no-video':
+    case 'zip-unsupported':
       blockers.add(status);
       break;
     case 'stat-missing':
     case 'body-missing':
       blockers.add('missing-articles');
       break;
+    case 'rar-nested-unverified':
+    case 'rar-no-file-entries':
+    case 'rar-header-not-found':
+    case 'sevenzip-signature-ok':
+    case 'sevenzip-insufficient-data':
     case 'archive-not-found':
     case 'archive-no-segments':
-    case 'rar-header-not-found':
-    case 'sevenzip-insufficient-data':
     case 'io-error':
     case 'stat-error':
     case 'body-error':
     case 'decode-error':
     case 'missing-filename':
-      warnings.add(status);
-      break;
-    case 'sevenzip-untested':
       warnings.add(status);
       break;
     default:
@@ -1086,524 +1059,11 @@ function handleArchiveStatus(status, blockers, warnings) {
   return false;
 }
 
-function inspectArchiveBuffer(buffer, password) {
-  if (buffer.length >= RAR4_SIGNATURE.length && buffer.subarray(0, RAR4_SIGNATURE.length).equals(RAR4_SIGNATURE)) {
-    return inspectRar4(buffer, password);
-  }
-
-  if (buffer.length >= RAR5_SIGNATURE.length && buffer.subarray(0, RAR5_SIGNATURE.length).equals(RAR5_SIGNATURE)) {
-    return inspectRar5(buffer, password);
-  }
-
-  if (buffer.length >= 6 && buffer[0] === 0x37 && buffer[1] === 0x7A) {
-    return inspectSevenZip(buffer);
-  }
-
-  if (buffer.length >= 4 && buffer.readUInt32LE(0) === ZIP_LOCAL_FILE_HEADER_SIGNATURE) {
-    return inspectZip(buffer);
-  }
-
-  return { status: 'rar-header-not-found' };
-}
-
-function inspectRar4(buffer, password) {
-  let offset = RAR4_SIGNATURE.length;
-  let storedDetails = null;
-  let nestedArchiveCount = 0;
-  let playableEntryFound = false;
-  let bufferExhausted = false;
-  const sampleEntries = [];
-
-  while (offset + 7 <= buffer.length) {
-    const headerCRC = buffer.readUInt16LE(offset);
-    const headerType = buffer[offset + 2];
-    const headerFlags = buffer.readUInt16LE(offset + 3);
-    const headerSize = buffer.readUInt16LE(offset + 5);
-
-    // Block type outside the valid RAR4 range (0x72-0x7B): stop parsing.
-    // This handles zero-filled buffer tails, alignment padding, and unknown sub-blocks
-    // that can appear between entries in multi-volume Blu-ray or large RAR archives.
-    if (headerType < 0x72 || headerType > 0x7B) {
-      break;
-    }
-
-    if (headerSize < 7) return { status: 'rar-corrupt-header' };
-    if (offset + headerSize > buffer.length) return { status: 'rar-insufficient-data' };
-
-    // Archive header (0x73): detect encrypted headers (MHD_ENCRYPTVER = 0x0080).
-    // When set, all subsequent headers are AES-128 encrypted. If we have a password,
-    // decrypt and re-parse; otherwise we can't inspect the archive contents.
-    // Uses the same KDF as SharpCompress CryptKey3 (SHA-1, 262144 rounds, AES-128-CBC).
-    if (headerType === 0x73 && (headerFlags & 0x0080)) {
-      const saltOffset = offset + headerSize;
-      if (saltOffset + 8 > buffer.length) {
-        return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'no-salt', archiveFlags: headerFlags } };
-      }
-      if (!password) {
-        return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'no-password', archiveFlags: headerFlags } };
-      }
-      const salt = buffer.subarray(saltOffset, saltOffset + 8);
-      let encryptedData = buffer.subarray(saltOffset + 8);
-      // Truncate to AES block boundary (16 bytes) — trailing bytes from segment decode
-      const alignedLen = encryptedData.length - (encryptedData.length % 16);
-      encryptedData = encryptedData.subarray(0, alignedLen);
-      if (encryptedData.length < 16) {
-        return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'too-short', archiveFlags: headerFlags } };
-      }
-      try {
-        const decrypted = decryptRar3Header(encryptedData, password, salt);
-        if (decrypted && decrypted.length > 7) {
-          // Re-parse the decrypted headers as if they were a raw RAR4 header stream
-          const result = inspectRar4DecryptedHeaders(decrypted, sampleEntries);
-          // If we successfully found file entries, the password worked
-          if (result.status !== 'rar-header-not-found') return result;
-        }
-      } catch (_) {
-        // AES decryption failed
-      }
-      // Decryption produced no valid headers — password wrong or corrupted data.
-      // nzbdav/SharpCompress will also fail with "Unknown Rar Header" in this case.
-      return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'decrypt-failed', archiveFlags: headerFlags } };
-    }
-
-    let addSize = 0;
-
-    // ADD_SIZE / LONG_BLOCK flag (0x8000): header has additional data after the header body
-    // This applies to ALL block types, not just file headers
-    if ((headerFlags & 0x8000) && headerType !== 0x74) {
-      if (offset + 7 + 4 <= buffer.length) {
-        addSize = buffer.readUInt32LE(offset + 7);
-      }
-    }
-
-    if (headerType === 0x74) {
-      let pos = offset + 7;
-      if (pos + 11 > buffer.length) return { status: 'rar-insufficient-data' };
-      
-      const packSize = buffer.readUInt32LE(pos); 
-      addSize = packSize;
-      
-      pos += 4; // pack size
-      pos += 4; // unpacked size
-      pos += 1; // host OS
-      pos += 4; // file CRC
-      pos += 4; // file time
-      if (pos >= buffer.length) return { status: 'rar-insufficient-data' };
-      pos += 1; // extraction version
-      const methodByte = buffer[pos]; pos += 1;
-      if (pos + 2 > buffer.length) return { status: 'rar-insufficient-data' };
-      const nameSize = buffer.readUInt16LE(pos); pos += 2;
-      pos += 4; // attributes
-      if (headerFlags & 0x0100) {
-        if (pos + 8 > buffer.length) return { status: 'rar-insufficient-data' };
-        const highPackSize = buffer.readUInt32LE(pos);
-        addSize += highPackSize * 4294967296;
-        pos += 8; // high pack size (4) + high unpack size (4)
-      }
-      // if (headerFlags & 0x0200) pos += 4; // REMOVED: 0x0200 is UNICODE, not size
-      if (pos + nameSize > buffer.length) return { status: 'rar-insufficient-data' };
-      const name = buffer.slice(pos, pos + nameSize).toString('utf8').replace(/\0/g, '');
-      recordSampleEntry(sampleEntries, name);
-      if (isIsoFileName(name)) {
-        return { status: 'rar-iso-image', details: { name, sampleEntries } };
-      }
-      const encrypted = Boolean(headerFlags & 0x0004);
-      const solid = Boolean(headerFlags & 0x0010);
-
-      // console.log(`[RAR4] Found entry: "${name}" (method: ${methodByte}, encrypted: ${encrypted}, solid: ${solid})`);
-
-      if (encrypted && solid) {
-        return { status: 'rar-solid-encrypted', details: { name, sampleEntries } };
-      }
-      if (methodByte !== 0x30) {
-        return { status: 'rar-compressed', details: { name, method: methodByte, sampleEntries } };
-      }
-
-      if (!storedDetails) {
-        storedDetails = { name, method: methodByte };
-      }
-      if (isVideoFileName(name)) {
-        playableEntryFound = true;
-      } else if (isArchiveEntryName(name)) {
-        nestedArchiveCount += 1;
-      }
-      if (isDiscStructurePath(name)) {
-        return { status: 'rar-disc-structure', details: { name, sampleEntries } };
-      }
-    }
-
-    // Temp debug
-    if (process.env.DEBUG_RAR4) console.log(`[RAR4] type=0x${headerType.toString(16)} flags=0x${headerFlags.toString(16)} hdrSize=${headerSize} addSize=${addSize} offset=${offset} next=${offset+headerSize+addSize} bufLen=${buffer.length}`);
-
-    offset += headerSize + addSize;
-    if (offset > buffer.length) {
-      bufferExhausted = true;
-    }
-  }
-
-  if (storedDetails) {
-    if (nestedArchiveCount > 0 && !playableEntryFound) {
-      return {
-        status: 'rar-nested-archive',
-        details: { nestedEntries: nestedArchiveCount, sampleEntries },
-      };
-    }
-    if (!playableEntryFound && sampleEntries.length > 0) {
-      // If we ran out of buffer before seeing all entries AND visible entries are
-      // only companion/metadata files (not actual media), the video file header may
-      // be beyond what we downloaded. Don't block — pass with a truncated flag.
-      // But if visible entries include non-video media (e.g. .mp3), still block.
-      if (bufferExhausted && !sampleEntries.some(isNonVideoMediaFile)) {
-        return { status: 'rar-stored', details: { ...storedDetails, sampleEntries, truncated: true } };
-      }
-      return { status: 'rar-no-video', details: { ...storedDetails, sampleEntries } };
-    }
-    return { status: 'rar-stored', details: { ...storedDetails, sampleEntries } };
-  }
-
-  return { status: 'rar-header-not-found' };
-}
-
-function inspectRar5(buffer, password, headersOnly) {
-  let offset = RAR5_SIGNATURE.length;
-  let nestedArchiveCount = 0;
-  let playableEntryFound = false;
-  let storedDetails = null;
-  let bufferExhausted = false;
-  const sampleEntries = [];
-
-  while (offset < buffer.length) {
-    if (offset + 7 > buffer.length) break;
-
-    // const crc = buffer.readUInt32LE(offset);
-    let pos = offset + 4;
-
-    const sizeRes = readRar5Vint(buffer, pos);
-    if (!sizeRes) break;
-    const headerSize = sizeRes.value;
-    pos += sizeRes.bytes;
-
-    const typeRes = readRar5Vint(buffer, pos);
-    if (!typeRes) break;
-    const headerType = typeRes.value;
-    pos += typeRes.bytes;
-
-    const flagsRes = readRar5Vint(buffer, pos);
-    if (!flagsRes) break;
-    const headerFlags = flagsRes.value;
-    pos += flagsRes.bytes;
-
-    let extraAreaSize = 0;
-    let dataSize = 0;
-
-    // Common header flags apply to ALL block types (RAR5 spec):
-    // 0x0001 = extra area present, 0x0002 = data area present
-    const hasExtraArea = (headerFlags & 0x0001) !== 0;
-    const hasData = (headerFlags & 0x0002) !== 0;
-
-    if (hasExtraArea) {
-      const extraRes = readRar5Vint(buffer, pos);
-      if (!extraRes) break;
-      extraAreaSize = extraRes.value;
-      pos += extraRes.bytes;
-    }
-
-    if (hasData) {
-      const dataRes = readRar5Vint(buffer, pos);
-      if (!dataRes) break;
-      dataSize = dataRes.value;
-      pos += dataRes.bytes;
-    }
-
-    // Correct offset calculation:
-    // Block = CRC(4) + Size(VINT) + HeaderData(headerSize) + Data(dataSize)
-    // We already advanced 'pos' past CRC and Size(VINT) to read the Type.
-    // Actually, 'headerSize' includes the Type, Flags, etc.
-    // So the block ends at: (offset + 4 + sizeRes.bytes) + headerSize + dataSize
-    const nextBlockOffset = offset + 4 + sizeRes.bytes + headerSize + (headersOnly ? 0 : dataSize);
-
-    // RAR5 Archive Encryption Header (type 4): all subsequent headers are AES-256 encrypted.
-    // Parse the encryption params, derive key via PBKDF2-HMAC-SHA256, decrypt and re-parse.
-    if (headerType === 0x04) {
-      // Parse encryption header fields (after common header fields already consumed)
-      const encVerRes = readRar5Vint(buffer, pos);
-      if (!encVerRes) return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'bad-enc-header', format: 'rar5' } };
-      pos += encVerRes.bytes;
-
-      const encFlagsRes = readRar5Vint(buffer, pos);
-      if (!encFlagsRes) return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'bad-enc-header', format: 'rar5' } };
-      const encFlags = encFlagsRes.value;
-      pos += encFlagsRes.bytes;
-
-      if (pos + 1 > buffer.length) return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'truncated', format: 'rar5' } };
-      const kdfCount = buffer[pos]; // binary log of iterations
-      pos += 1;
-
-      if (pos + 16 > buffer.length) return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'truncated', format: 'rar5' } };
-      const salt = buffer.subarray(pos, pos + 16);
-      pos += 16;
-
-      const hasPswCheck = (encFlags & 0x0001) !== 0;
-      let pswCheck = null;
-      if (hasPswCheck) {
-        if (pos + 12 > buffer.length) return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'truncated', format: 'rar5' } };
-        pswCheck = buffer.subarray(pos, pos + 12); // 8 bytes check + 4 bytes checksum
-        pos += 12;
-      }
-
-      if (!password) {
-        return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'no-password', format: 'rar5' } };
-      }
-
-      // Derive AES-256 key via PBKDF2-HMAC-SHA256 (matching nzbdav's GenerateRarPbkdf2Key)
-      const iterations = 1 << kdfCount;
-      const saltWithBlock = Buffer.concat([salt, Buffer.from([0, 0, 0, 1])]);
-      const derivedParts = deriveRar5Key(password, saltWithBlock, iterations);
-
-      // Password verification
-      if (hasPswCheck && pswCheck) {
-        const derivedCheck = Buffer.alloc(8, 0);
-        for (let i = 0; i < 32; i++) {
-          derivedCheck[i % 8] ^= derivedParts[2][i];
-        }
-        if (!derivedCheck.equals(pswCheck.subarray(0, 8))) {
-          return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'wrong-password', format: 'rar5' } };
-        }
-      }
-
-      const aesKey = derivedParts[0].subarray(0, 32); // AES-256 key
-
-      // After the encryption header, each subsequent header block is:
-      // [16-byte IV] [encrypted data aligned to 16 bytes]
-      // We need to decrypt header by header.
-      const encOffset = nextBlockOffset;
-      if (encOffset + 16 > buffer.length) {
-        return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'no-encrypted-data', format: 'rar5' } };
-      }
-
-      // Decrypt all remaining data as a continuous stream, each block has its own IV
-      try {
-        const decryptedHeaders = decryptRar5Headers(buffer, encOffset, aesKey);
-        if (decryptedHeaders && decryptedHeaders.length > 0) {
-          // Prepend the RAR5 signature so inspectRar5 can re-parse the decrypted headers
-          const fakeBuffer = Buffer.concat([RAR5_SIGNATURE, decryptedHeaders]);
-          const result = inspectRar5(fakeBuffer, null, true);
-          if (result.status !== 'rar-header-not-found') return result;
-        }
-      } catch (_) {
-        // Decryption failed
-      }
-
-      return { status: 'rar-encrypted-headers-decrypt-fail', details: { reason: 'decrypt-failed', format: 'rar5' } };
-    }
-
-    if (headerType === 0x02) { // File Header
-      const fileFlagsRes = readRar5Vint(buffer, pos);
-      if (fileFlagsRes) {
-        pos += fileFlagsRes.bytes;
-        const fileFlags = fileFlagsRes.value;
-
-        const unpackSizeRes = readRar5Vint(buffer, pos);
-        if (unpackSizeRes) {
-          pos += unpackSizeRes.bytes;
-
-          const attrRes = readRar5Vint(buffer, pos);
-          if (attrRes) {
-            pos += attrRes.bytes;
-
-            if (fileFlags & 0x0002) pos += 4; // MTime
-            if (fileFlags & 0x0004) pos += 4; // CRC
-
-            const compInfoRes = readRar5Vint(buffer, pos);
-            if (compInfoRes) {
-              const compInfo = compInfoRes.value;
-              const methodCode = compInfo & 0x3F;
-              if (methodCode !== 0) {
-                return {
-                  status: 'rar-compressed',
-                  details: { method: methodCode, compInfo, format: 'rar5', sampleEntries },
-                };
-              }
-              pos += compInfoRes.bytes;
-
-              const hostOsRes = readRar5Vint(buffer, pos);
-              if (hostOsRes) {
-                pos += hostOsRes.bytes;
-
-                const nameLenRes = readRar5Vint(buffer, pos);
-                if (nameLenRes) {
-                  pos += nameLenRes.bytes;
-                  const nameLen = nameLenRes.value;
-
-                  if (pos + nameLen <= buffer.length) {
-                    const name = buffer.slice(pos, pos + nameLen).toString('utf8');
-                    // console.log(`[RAR5] Found entry: "${name}"`);
-
-                    if (!storedDetails) storedDetails = { name };
-                    recordSampleEntry(sampleEntries, name);
-                    if (isIsoFileName(name)) {
-                      return { status: 'rar-iso-image', details: { name, sampleEntries } };
-                    }
-
-                    if (isVideoFileName(name)) {
-                      playableEntryFound = true;
-                    } else if (isArchiveEntryName(name)) {
-                      nestedArchiveCount += 1;
-                    }
-                    if (isDiscStructurePath(name)) {
-                      return { status: 'rar-disc-structure', details: { name, sampleEntries } };
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    offset = nextBlockOffset;
-    if (offset > buffer.length) {
-      bufferExhausted = true;
-    }
-  }
-
-  if (storedDetails) {
-    if (nestedArchiveCount > 0 && !playableEntryFound) {
-      return {
-        status: 'rar-nested-archive',
-        details: { nestedEntries: nestedArchiveCount, sampleEntries },
-      };
-    }
-    if (!playableEntryFound && sampleEntries.length > 0) {
-      if (bufferExhausted && !sampleEntries.some(isNonVideoMediaFile)) {
-        return { status: 'rar-stored', details: { ...storedDetails, sampleEntries, truncated: true } };
-      }
-      return { status: 'rar-no-video', details: { ...storedDetails, sampleEntries } };
-    }
-    return { status: 'rar-stored', details: { ...storedDetails, sampleEntries } };
-  }
-
-  // RAR5: couldn't parse file entries — don't assume stored
-  return { status: 'rar-header-not-found', details: { note: 'rar5-no-file-entries', sampleEntries } };
-}
-
-function readRar5Vint(buffer, offset) {
-  let result = 0;
-  let shift = 0;
-  let bytes = 0;
-  while (offset + bytes < buffer.length) {
-    const b = buffer[offset + bytes];
-    bytes += 1;
-    result += (b & 0x7F) * Math.pow(2, shift);
-    shift += 7;
-    if ((b & 0x80) === 0) {
-      return { value: result, bytes };
-    }
-    if (shift > 50) break;
-  }
-  return null;
-}
-
-function inspectZip(buffer) {
-  let offset = 0;
-  let nestedArchiveCount = 0;
-  let playableEntryFound = false;
-  let storedDetails = null;
-  const sampleEntries = [];
-
-  while (offset + 4 <= buffer.length) {
-    const signature = buffer.readUInt32LE(offset);
-
-    if (signature === ZIP_CENTRAL_DIRECTORY_SIGNATURE || signature === ZIP_END_OF_CENTRAL_DIRECTORY_SIGNATURE) {
-      break;
-    }
-
-    if (signature !== ZIP_LOCAL_FILE_HEADER_SIGNATURE) {
-      break;
-    }
-
-    if (offset + 30 > buffer.length) return { status: 'rar-insufficient-data' };
-
-    const flags = buffer.readUInt16LE(offset + 6);
-    const method = buffer.readUInt16LE(offset + 8);
-    const compressedSize = buffer.readUInt32LE(offset + 18);
-    const nameLength = buffer.readUInt16LE(offset + 26);
-    const extraLength = buffer.readUInt16LE(offset + 28);
-
-    const headerEnd = offset + 30 + nameLength + extraLength;
-    if (headerEnd > buffer.length) return { status: 'rar-insufficient-data' };
-
-    const name = buffer.slice(offset + 30, offset + 30 + nameLength).toString('utf8').replace(/\0/g, '');
-    recordSampleEntry(sampleEntries, name);
-
-    if (!storedDetails) {
-      storedDetails = { name, method, format: 'zip' };
-    }
-
-    if (isIsoFileName(name)) {
-      return { status: 'rar-iso-image', details: { name, sampleEntries } };
-    }
-
-    if ((flags & 0x0001) !== 0) {
-      return { status: 'rar-encrypted', details: { name, format: 'zip', sampleEntries } };
-    }
-
-    if (method !== 0) {
-      return { status: 'rar-compressed', details: { name, method, format: 'zip', sampleEntries } };
-    }
-
-    if (isVideoFileName(name)) {
-      playableEntryFound = true;
-    } else if (isArchiveEntryName(name)) {
-      nestedArchiveCount += 1;
-    }
-    if (isDiscStructurePath(name)) {
-      return { status: 'rar-disc-structure', details: { name, sampleEntries } };
-    }
-
-    if (compressedSize === 0xFFFFFFFF) return { status: 'rar-insufficient-data' };
-
-    const nextOffset = headerEnd + compressedSize;
-    if (nextOffset <= offset) return { status: 'rar-insufficient-data' };
-    if (nextOffset > buffer.length) return { status: 'rar-insufficient-data' };
-    offset = nextOffset;
-  }
-
-  if (storedDetails) {
-    if (nestedArchiveCount > 0 && !playableEntryFound) {
-      return {
-        status: 'rar-nested-archive',
-        details: { nestedEntries: nestedArchiveCount, sampleEntries },
-      };
-    }
-    return { status: 'rar-stored', details: { ...storedDetails, sampleEntries } };
-  }
-
-  return { status: 'rar-header-not-found' };
-}
-
-// Simple 7z signature check (used as fallback by inspectArchiveBuffer)
-function inspectSevenZip(buffer) {
-  if (buffer.length < 6
-    || buffer[0] !== 0x37
-    || buffer[1] !== 0x7A
-    || buffer[2] !== 0xBC
-    || buffer[3] !== 0xAF
-    || buffer[4] !== 0x27
-    || buffer[5] !== 0x1C) {
-    return { status: 'sevenzip-insufficient-data', details: 'invalid or missing 7z signature' };
-  }
-  return { status: 'sevenzip-signature-ok' };
-}
-
 // ---------------------------------------------------------------------------
 // 7z deep inspection: fetch start header (first segment of first part) and
 // footer (last segment of last part), then parse the metadata header in pure
 // JS to determine if all coders are copy-only (stored).
 // ---------------------------------------------------------------------------
-
-const SEVENZIP_SIGNATURE = Buffer.from([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
 
 function findSevenZipParts(files, targetFile) {
   const targetName = targetFile.filename || guessFilenameFromSubject(targetFile.subject);
@@ -1696,88 +1156,24 @@ async function inspectSevenZipDeep(file, ctx, allFiles, client, nzbPassword) {
 
   let lastError = null;
   for (const metadataSlice of attempts) {
-    const parseResult = parseSevenZipMetadata(metadataSlice);
-    if (parseResult.error) {
-      lastError = { error: parseResult.error, sliceLen: metadataSlice.length, firstBytes: metadataSlice.subarray(0, Math.min(8, metadataSlice.length)).toString('hex') };
+    let parsed = parseSevenZipMetadata(metadataSlice);
+    if (parsed.error) {
+      lastError = { error: parsed.error, sliceLen: metadataSlice.length, firstBytes: metadataSlice.subarray(0, Math.min(8, metadataSlice.length)).toString('hex') };
       continue;
     }
 
-    // If encoded header, try to decompress the real header from footerBuf
-    if (parseResult.encodedHeader && parseResult.encodedInfo) {
-      try {
-        const realHeader = await decompressEncodedHeader(parseResult.encodedInfo, footerBuf, nextHeaderSize);
-        if (realHeader) {
-          const innerResult = parseSevenZipMetadata(realHeader);
-          if (!innerResult.error && !innerResult.encodedHeader) {
-            const fnames = innerResult.filenames || [];
-            const nestedArchive = sz_detectNestedArchive(fnames);
-            if (innerResult.compressed) {
-              return { status: 'sevenzip-unsupported', details: { reason: 'compressed-coder-detected', nextHeaderSize, footerLen: footerBuf.length, encodedHeader: true, debug: innerResult.debug, filenames: fnames } };
-            }
-            if (nestedArchive) {
-              return { status: 'sevenzip-nested-archive', details: { reason: 'nested-archive-detected', nestedType: nestedArchive, nextHeaderSize, footerLen: footerBuf.length, encodedHeader: true, filenames: fnames } };
-            }
-            if (sz_hasDiscStructure(fnames)) {
-              return { status: 'sevenzip-unsupported', details: { reason: 'disc-structure-detected', nextHeaderSize, footerLen: footerBuf.length, encodedHeader: true, filenames: fnames } };
-            }
-            const innerStatus = sz_hasPlayableVideo(fnames) ? 'sevenzip-stored' : 'sevenzip-signature-ok';
-            return { status: innerStatus, details: { reason: 'copy-only-confirmed', nextHeaderSize, footerLen: footerBuf.length, encodedHeader: true, debug: innerResult.debug, filenames: fnames } };
-          }
-          // Inner parse failed
-          return { status: 'sevenzip-signature-ok', details: { reason: 'encoded-header-inner-parse-failed', nextHeaderSize, footerLen: footerBuf.length, innerError: innerResult.error, realHeaderLen: realHeader.length, realHeaderFirst8: realHeader.subarray(0, Math.min(8, realHeader.length)).toString('hex') } };
-        }
-        // realHeader was null — check if the encoded header is encrypted (AES)
-        const method = parseResult.encodedInfo?.coderMethod || '';
-        if (method.startsWith('06f107')) {
-          // If we have a password from NZB metadata, try to decrypt the encoded header
-          if (nzbPassword && parseResult.encodedInfo.coders?.length >= 1) {
-            try {
-              const decryptedHeader = await decryptEncodedHeader(parseResult.encodedInfo, footerBuf, nextHeaderSize, nzbPassword);
-              if (decryptedHeader) {
-                const innerResult = parseSevenZipMetadata(decryptedHeader);
-                if (!innerResult.error && !innerResult.encodedHeader) {
-                  const fnames = innerResult.filenames || [];
-                  const nestedArchive = sz_detectNestedArchive(fnames);
-                  if (innerResult.compressed) {
-                    return { status: 'sevenzip-unsupported', details: { reason: 'encrypted-compressed-coder', nextHeaderSize, footerLen: footerBuf.length, encodedHeader: true, encrypted: true, debug: innerResult.debug, filenames: fnames } };
-                  }
-                  if (nestedArchive) {
-                    return { status: 'sevenzip-nested-archive', details: { reason: 'encrypted-nested-archive', nestedType: nestedArchive, nextHeaderSize, footerLen: footerBuf.length, encodedHeader: true, encrypted: true, filenames: fnames } };
-                  }
-                  if (sz_hasDiscStructure(fnames)) {
-                    return { status: 'sevenzip-unsupported', details: { reason: 'encrypted-disc-structure', nextHeaderSize, footerLen: footerBuf.length, encodedHeader: true, encrypted: true, filenames: fnames } };
-                  }
-                  const innerStatus = sz_hasPlayableVideo(fnames) ? 'sevenzip-stored' : 'sevenzip-signature-ok';
-                  return { status: innerStatus, details: { reason: 'encrypted-copy-confirmed', nextHeaderSize, footerLen: footerBuf.length, encodedHeader: true, encrypted: true, debug: innerResult.debug, filenames: fnames } };
-                }
-              }
-            } catch (decryptErr) {
-              // Decryption failed — fall through to sevenzip-encrypted
-            }
-          }
-          return { status: 'sevenzip-encrypted', details: { reason: 'aes-encrypted-header', nextHeaderSize, footerLen: footerBuf.length, encodedInfo: parseResult.encodedInfo } };
-        }
-        return { status: 'sevenzip-signature-ok', details: { reason: 'encoded-header-decompress-null', nextHeaderSize, footerLen: footerBuf.length, encodedInfo: parseResult.encodedInfo } };
-      } catch (decompErr) {
-        return { status: 'sevenzip-signature-ok', details: { reason: 'encoded-header-decompress-error', nextHeaderSize, footerLen: footerBuf.length, decompError: decompErr?.message, encodedInfo: parseResult.encodedInfo } };
+    const context = { nextHeaderSize, footerLen: footerBuf.length, encodedHeader: Boolean(parsed.encodedHeader) };
+    if (parsed.encodedHeader) {
+      const unpacked = await unpackEncodedHeader(parsed.encodedInfo, footerBuf, nextHeaderSize, nzbPassword);
+      if (!unpacked.header) return { status: unpacked.status, details: { ...context, reason: unpacked.reason } };
+      parsed = parseSevenZipMetadata(unpacked.header);
+      if (parsed.error || parsed.encodedHeader) {
+        return { status: 'sevenzip-signature-ok', details: { ...context, reason: 'encoded-header-inner-parse-failed', innerError: parsed.error } };
       }
-    } else if (parseResult.encodedHeader) {
-      return { status: 'sevenzip-signature-ok', details: { reason: 'encoded-header-no-info', nextHeaderSize, footerLen: footerBuf.length, debug: parseResult.debug } };
     }
 
-    if (parseResult.compressed) {
-      return { status: 'sevenzip-unsupported', details: { reason: 'compressed-coder-detected', nextHeaderSize, footerLen: footerBuf.length, debug: parseResult.debug, filenames: parseResult.filenames || [] } };
-    }
-    const fnames = parseResult.filenames || [];
-    const nestedArchive = sz_detectNestedArchive(fnames);
-    if (nestedArchive) {
-      return { status: 'sevenzip-nested-archive', details: { reason: 'nested-archive-detected', nestedType: nestedArchive, nextHeaderSize, footerLen: footerBuf.length, filenames: fnames } };
-    }
-    if (sz_hasDiscStructure(fnames)) {
-      return { status: 'sevenzip-unsupported', details: { reason: 'disc-structure-detected', nextHeaderSize, footerLen: footerBuf.length, filenames: fnames } };
-    }
-    const finalStatus = sz_hasPlayableVideo(fnames) ? 'sevenzip-stored' : 'sevenzip-signature-ok';
-    return { status: finalStatus, details: { reason: 'copy-only-confirmed', nextHeaderSize, footerLen: footerBuf.length, debug: parseResult.debug, filenames: fnames } };
+    const verdict = judgeSevenZipEntries(parsed.entries, headerBuf, nzbPassword);
+    return { status: verdict.status, details: { ...context, ...verdict.details } };
   }
 
   // All attempts failed
@@ -1791,9 +1187,61 @@ async function inspectSevenZipDeep(file, ctx, allFiles, client, nzbPassword) {
   } };
 }
 
+// Turns a packed (and maybe encrypted) metadata header into the plain one.
+async function unpackEncodedHeader(info, footerBuf, metaSize, password) {
+  if (!info) return { status: 'sevenzip-signature-ok', reason: 'encoded-header-no-info' };
+  try {
+    const encrypted = (info.coders || []).some((coder) => coder.method.startsWith('06f107'));
+    if (encrypted) {
+      const header = password ? await decryptEncodedHeader(info, footerBuf, metaSize, password) : null;
+      return header ? { header } : { status: 'sevenzip-encrypted', reason: 'aes-encrypted-header' };
+    }
+    const header = await decompressEncodedHeader(info, footerBuf, metaSize);
+    return header ? { header } : { status: 'sevenzip-signature-ok', reason: 'encoded-header-decompress-null' };
+  } catch (err) {
+    return { status: 'sevenzip-signature-ok', reason: `encoded-header-decompress-error: ${err?.message}` };
+  }
+}
+
+// The entry rules are the same as for RAR; only the status names differ.
+const SEVENZIP_STATUSES = {
+  'rar-stored': 'sevenzip-stored',
+  'rar-compressed': 'sevenzip-unsupported',
+  'rar-iso-image': 'sevenzip-unsupported',
+  'rar-disc-structure': 'sevenzip-unsupported',
+  'rar-encrypted': 'sevenzip-encrypted',
+  'rar-encrypted-headers-decrypt-fail': 'sevenzip-encrypted',
+  'rar-nested-archive': 'sevenzip-nested-archive',
+  'rar-no-video': 'sevenzip-no-video',
+};
+
+/**
+ * @param {Array} entries      from parseSevenZipMetadata
+ * @param {Buffer} startBuf    the start of the archive, where the first entries' data is
+ */
+function judgeSevenZipEntries(entries, startBuf, password) {
+  const scan = createEntryScan({
+    password,
+    format: '7z',
+    inspectInner: (entry) => (entry.dataOffset < startBuf.length && !entry.encrypted
+      ? inspectArchiveBuffer(startBuf.subarray(entry.dataOffset), password, 1)
+      : null),
+  });
+  let result = null;
+  for (const entry of entries) {
+    result = scan.add(entry);
+    if (result) break;
+  }
+  result = result || scan.finish();
+  return {
+    status: SEVENZIP_STATUSES[result.status] || 'sevenzip-signature-ok',
+    details: { reason: result.status, ...result.details },
+  };
+}
+
 // ---------------------------------------------------------------------------
-// Pure-JS 7z metadata header parser — reads just enough to determine if all
-// coder methods are copy (0x00) or compressed.
+// Pure-JS 7z metadata header parser — lists the files, whether each is stored
+// or compressed, encrypted or not, and where its data starts.
 // ---------------------------------------------------------------------------
 
 function parseSevenZipMetadata(buffer) {
@@ -1806,63 +1254,90 @@ function parseSevenZipMetadata(buffer) {
     if (rootId === 0x17) {
       try {
         const info = sz_parseEncodedHeaderInfo(reader);
-        return { compressed: false, encodedHeader: true, encodedInfo: info, debug: { rootId: '0x17-encoded', ...info } };
+        return { encodedHeader: true, encodedInfo: info };
       } catch (err) {
-        return { compressed: false, encodedHeader: true, debug: { rootId: '0x17-encoded', parseError: err?.message } };
+        return { encodedHeader: true, encodedInfo: null };
       }
     }
     // 0x01 = kHeader (uncompressed metadata — we can parse coders)
     if (rootId !== 0x01) return { error: 'unexpected-root-id' };
 
-    let streamsResult = null;
-    let filenames = null;
+    let streams = null;
+    let files = [];
     while (true) {
       const sectionId = sz_readByte(reader);
       if (sectionId === 0x00) break; // kEnd
       if (sectionId === 0x04) { // kMainStreamsInfo
-        streamsResult = sz_parseStreamsInfo(reader);
+        streams = sz_parseStreamsInfo(reader);
       } else if (sectionId === 0x02) { // kArchiveProperties
         sz_skipPropertyBlock(reader);
       } else if (sectionId === 0x03) { // kAdditionalStreamsInfo
         return { error: 'additional-streams-before-main' };
       } else if (sectionId === 0x05) { // kFilesInfo
-        filenames = sz_parseFilesInfo(reader);
+        files = sz_parseFilesInfo(reader);
       } else {
         return { error: `unsupported-section-${sectionId}` };
       }
     }
-    const compressed = streamsResult ? streamsResult.compressed : false;
-    return { compressed, debug: streamsResult?.debug, filenames: filenames || [] };
+    return { entries: sz_buildEntries(streams, files) };
   } catch (err) {
     return { error: err?.message || 'parse-exception' };
   }
 }
 
 function sz_parseStreamsInfo(reader) {
-  let copyOnly = false;
-  let sawUnpack = false;
-  let debug = null;
-  let numFolders = 0;
+  let packPos = 0;
+  let packSizes = [];
   let folders = [];
   while (true) {
     const id = sz_readByte(reader);
     if (id === 0x00) break; // kEnd
     if (id === 0x06) { // kPackInfo
-      sz_skipPackInfo(reader);
+      ({ packPos, packSizes } = sz_parsePackInfo(reader));
     } else if (id === 0x07) { // kUnpackInfo
-      const result = sz_parseUnpackInfo(reader);
-      copyOnly = result.copyOnly;
-      debug = result.debug;
-      numFolders = result.numFolders;
-      folders = result.folders;
-      sawUnpack = true;
+      folders = sz_parseUnpackInfo(reader);
     } else if (id === 0x08) { // kSubStreamsInfo
-      sz_skipSubStreamsInfo(reader, numFolders, folders);
+      sz_parseSubStreamsInfo(reader, folders);
     } else {
       throw new Error(`unsupported-streams-block-${id}`);
     }
   }
-  return { copyOnly: sawUnpack ? copyOnly : false, compressed: sawUnpack ? !copyOnly : false, debug };
+  return { packPos, packSizes, folders };
+}
+
+// Combines the file names with the folders ("folder" = one coder chain, holding
+// the data of one or more files in order).
+function sz_buildEntries(streams, files) {
+  const entries = [];
+  const folders = streams?.folders || [];
+  let folderIndex = 0;
+  let fileInFolder = 0;
+  let packIndex = 0;
+  let offset = 32 + (streams?.packPos || 0); // data follows the 32-byte start header
+  for (const file of files) {
+    if (!file.hasStream) continue; // folder or empty file
+    while (folderIndex < folders.length && fileInFolder >= folders[folderIndex].fileSizes.length) {
+      const packed = folders[folderIndex].packedStreams;
+      const packedSize = (streams.packSizes.slice(packIndex, packIndex + packed)).reduce((sum, size) => sum + size, 0);
+      const read = folders[folderIndex].fileSizes.reduce((sum, size) => sum + size, 0);
+      offset += packedSize - (folders[folderIndex].stored ? read : 0);
+      packIndex += packed;
+      folderIndex += 1;
+      fileInFolder = 0;
+    }
+    const folder = folders[folderIndex];
+    if (!folder) throw new Error('file-without-folder');
+    entries.push({
+      name: file.name,
+      stored: folder.stored,
+      method: folder.methods.join('+'),
+      encrypted: folder.encrypted,
+      dataOffset: folder.stored && !folder.encrypted ? offset : null,
+    });
+    if (folder.stored) offset += folder.fileSizes[fileInFolder];
+    fileInFolder += 1;
+  }
+  return entries;
 }
 
 function sz_parseUnpackInfo(reader) {
@@ -1870,30 +1345,26 @@ function sz_parseUnpackInfo(reader) {
   const numFolders = sz_readNumber(reader);
   if (sz_readByte(reader) !== 0) throw new Error('external-folders-unsupported');
 
-  let allCopy = true;
   const folders = [];
-  const coderDebug = [];
-  for (let i = 0; i < numFolders; i++) {
-    const folder = sz_parseFolder(reader);
-    folders.push(folder);
-    if (!folder.copyOnly) allCopy = false;
-    coderDebug.push(folder.coderInfo);
-  }
+  for (let i = 0; i < numFolders; i++) folders.push(sz_parseFolder(reader));
 
   if (sz_readByte(reader) !== 0x0C) throw new Error('expected-kCodersUnpackSize');
   for (const folder of folders) {
-    for (let i = 0; i < folder.totalOutStreams; i++) sz_readNumber(reader);
+    const sizes = [];
+    for (let i = 0; i < folder.totalOutStreams; i++) sizes.push(sz_readNumber(reader));
+    // Stored chains keep the size, so any of them is the folder's size.
+    folder.unpackSize = sizes[0] || 0;
+    folder.fileSizes = [folder.unpackSize]; // one file, unless kSubStreamsInfo says otherwise
   }
 
   const nextId = sz_readByte(reader);
   if (nextId === 0x0A) { // kCRC
-    sz_skipBoolVector(reader, numFolders, true);
+    sz_readDigests(reader, numFolders).forEach((defined, i) => { folders[i].hasCrc = defined; });
     if (sz_readByte(reader) !== 0x00) throw new Error('expected-kEnd-after-crc');
   } else if (nextId !== 0x00) {
     throw new Error('unexpected-after-unpack');
   }
-
-  return { copyOnly: allCopy, numFolders, folders, debug: { numFolders, coderDebug } };
+  return folders;
 }
 
 function sz_parseFolder(reader) {
@@ -1901,8 +1372,9 @@ function sz_parseFolder(reader) {
   if (numCoders <= 0 || numCoders > 32) throw new Error('bad-coder-count');
   let totalIn = 0;
   let totalOut = 0;
-  let copyOnly = true;
-  const coderInfo = [];
+  let stored = true;
+  let encrypted = false;
+  const methods = [];
   for (let i = 0; i < numCoders; i++) {
     const mainByte = sz_readByte(reader);
     const idSize = mainByte & 0x0F; // CodecIdSize (0 = Copy method)
@@ -1922,32 +1394,35 @@ function sz_parseFolder(reader) {
     const methodHex = Buffer.from(methodId).toString('hex');
     const isCopy = (idSize === 1 && methodId[0] === 0x00) || idSize === 0;
     const isAES = methodHex.startsWith('06f107');
-    if (!isCopy && !isAES) copyOnly = false;
-    coderInfo.push({ mainByte: '0x' + mainByte.toString(16), idSize, methodHex, isCopy });
+    if (!isCopy && !isAES) stored = false;
+    if (isAES) encrypted = true;
+    methods.push(methodHex || '00');
   }
   const numBindPairs = totalOut > 0 ? totalOut - 1 : 0;
   for (let i = 0; i < numBindPairs; i++) { sz_readNumber(reader); sz_readNumber(reader); }
   const numPacked = totalIn - numBindPairs;
   if (numPacked > 1) { for (let i = 0; i < numPacked; i++) sz_readNumber(reader); }
-  return { copyOnly, totalOutStreams: totalOut, coderInfo };
+  return { stored, encrypted, methods, totalOutStreams: totalOut, packedStreams: numPacked, hasCrc: false };
 }
 
-function sz_skipPackInfo(reader) {
-  sz_readNumber(reader); // packPos
+function sz_parsePackInfo(reader) {
+  const packPos = sz_readNumber(reader);
   const numPackStreams = sz_readNumber(reader);
+  const packSizes = [];
   while (true) {
     const id = sz_readByte(reader);
     if (id === 0x00) break; // kEnd
     if (id === 0x09) { // kSize
-      for (let i = 0; i < numPackStreams; i++) sz_readNumber(reader);
+      for (let i = 0; i < numPackStreams; i++) packSizes.push(sz_readNumber(reader));
     } else if (id === 0x0A) { // kCRC
-      sz_skipBoolVector(reader, numPackStreams, true);
+      sz_readDigests(reader, numPackStreams);
     } else {
       // Unknown sub-block in PackInfo; skip by reading size + data
       const size = sz_readNumber(reader);
       sz_skip(reader, size);
     }
   }
+  return { packPos, packSizes };
 }
 
 function sz_skipPropertyBlock(reader) {
@@ -1959,124 +1434,81 @@ function sz_skipPropertyBlock(reader) {
   }
 }
 
-// Skip SubStreamsInfo (0x08). Requires folder info from UnpackInfo.
+// SubStreamsInfo (0x08): how many files each folder holds, and their sizes.
 // Format: kNumUnPackStream? (0x0D), kSize? (0x09), kCRC? (0x0A), kEnd (0x00)
-function sz_skipSubStreamsInfo(reader, numFolders, folders) {
-  let numSubStreams = new Array(numFolders).fill(1); // default 1 per folder
-  let totalSubStreams = numFolders;
-  while (true) {
-    const id = sz_readByte(reader);
-    if (id === 0x00) break; // kEnd
-    if (id === 0x0D) { // kNumUnPackStream
-      totalSubStreams = 0;
-      for (let i = 0; i < numFolders; i++) {
-        numSubStreams[i] = sz_readNumber(reader);
-        totalSubStreams += numSubStreams[i];
-      }
-    } else if (id === 0x09) { // kSize
-      for (let i = 0; i < numFolders; i++) {
-        // Read (numSubStreams[i] - 1) sizes per folder; last size is implicit
-        for (let j = 0; j < numSubStreams[i] - 1; j++) sz_readNumber(reader);
-      }
-    } else if (id === 0x0A) { // kCRC
-      // Count streams that need CRC: those in folders with >1 sub-stream,
-      // or those without CRC defined in UnpackInfo
-      sz_skipBoolVector(reader, totalSubStreams, true);
+function sz_parseSubStreamsInfo(reader, folders) {
+  let id = sz_readByte(reader);
+  const counts = folders.map(() => 1);
+  if (id === 0x0D) { // kNumUnPackStream
+    for (let i = 0; i < folders.length; i++) counts[i] = sz_readNumber(reader);
+    id = sz_readByte(reader);
+  }
+  const listed = id === 0x09; // kSize
+  folders.forEach((folder, i) => {
+    const sizes = [];
+    // The size of the last file is what remains of the folder.
+    let rest = folder.unpackSize || 0;
+    for (let j = 0; j < counts[i] - 1; j++) {
+      const size = listed ? sz_readNumber(reader) : 0;
+      sizes.push(size);
+      rest -= size;
+    }
+    if (counts[i] > 0) sizes.push(rest);
+    folder.fileSizes = sizes;
+  });
+  if (listed) id = sz_readByte(reader);
+  while (id !== 0x00) {
+    if (id === 0x0A) { // kCRC
+      // A folder with one file keeps the CRC it was given in UnpackInfo.
+      const missing = folders.reduce((sum, folder, i) => sum + (counts[i] === 1 && folder.hasCrc ? 0 : counts[i]), 0);
+      sz_readDigests(reader, missing);
     } else {
-      // Unknown sub-block — try to skip by reading size
       const size = sz_readNumber(reader);
       sz_skip(reader, size);
     }
+    id = sz_readByte(reader);
   }
-}
-
-// Detect nested archive files inside a 7z. Returns the type string or null.
-const NESTED_ARCHIVE_RE = /\.(rar|r\d{2,3}|zip|7z|iso)$/i;
-function sz_detectNestedArchive(filenames) {
-  for (const name of filenames) {
-    const match = NESTED_ARCHIVE_RE.exec(name);
-    if (match) return match[1].toLowerCase();
-  }
-  return null;
-}
-
-function sz_hasDiscStructure(filenames) {
-  for (const name of filenames) {
-    if (isDiscStructurePath(name)) return true;
-  }
-  return false;
-}
-
-// Check if any filename is a playable video (not inside Sample/Proof folders, not .iso).
-const SAMPLE_PROOF_FOLDER_RE = /[\\/](sample|proof)[\\/]/i;
-function sz_hasPlayableVideo(filenames) {
-  for (const name of filenames) {
-    if (!name) continue;
-    // Skip files inside Sample or Proof subdirectories
-    if (SAMPLE_PROOF_FOLDER_RE.test(name)) continue;
-    // Skip numbered m2ts files (Blu-ray disc clips)
-    if (isBlurayStreamClip(name)) continue;
-    // Check if it's a video file extension
-    if (isVideoFileName(name)) return true;
-  }
-  return false;
 }
 
 function sz_parseFilesInfo(reader) {
   const numFiles = sz_readNumber(reader);
   if (numFiles < 0 || numFiles > 100000) throw new Error('bad-file-count');
-  const filenames = [];
+  const names = [];
+  let emptyStreams = [];
   while (true) {
     const propType = sz_readByte(reader);
     if (propType === 0x00) break; // kEnd
     const size = sz_readNumber(reader);
-    if (propType === 0x11) { // kName
-      // First byte: 0 = inline, 1 = external
-      const external = sz_readByte(reader);
-      if (external !== 0) {
-        sz_skip(reader, size - 1);
-      } else {
-        // Names are stored as UTF-16LE NUL-terminated strings, concatenated
-        const namesData = sz_readBytes(reader, size - 1);
-        let start = 0;
-        for (let i = 0; i < numFiles; i++) {
-          // Find the double-NUL (0x00 0x00) terminator for UTF-16LE
-          let end = start;
-          while (end + 1 < namesData.length) {
-            if (namesData[end] === 0 && namesData[end + 1] === 0) break;
-            end += 2;
-          }
-          const nameSlice = namesData.subarray(start, end);
-          try {
-            filenames.push(nameSlice.swap16 ? Buffer.from(nameSlice).toString('utf16le') : new TextDecoder('utf-16le').decode(nameSlice));
-          } catch { filenames.push(''); }
-          start = end + 2; // skip past NUL terminator
-        }
-      }
+    if (propType === 0x0E) { // kEmptyStream: folders and empty files
+      emptyStreams = sz_readBits(reader, numFiles);
+    } else if (propType === 0x11) { // kName
+      if (sz_readByte(reader) !== 0) throw new Error('external-names-unsupported');
+      // UTF-16LE, each ending in a zero character
+      sz_readBytes(reader, size - 1).toString('utf16le').split('\0').slice(0, numFiles)
+        .forEach((name) => names.push(name));
     } else {
       sz_skip(reader, size);
     }
   }
-  return filenames;
+  return names.map((name, i) => ({ name, hasStream: !emptyStreams[i] }));
 }
 
-function sz_skipBoolVector(reader, count, readCrcs) {
-  const allDefined = sz_readByte(reader);
-  let definedCount = count;
-  if (allDefined === 0) {
-    definedCount = 0;
-    let mask = 0;
-    let value = 0;
-    for (let i = 0; i < count; i++) {
-      if (mask === 0) { value = sz_readByte(reader); mask = 0x80; }
-      if (value & mask) definedCount++;
-      mask >>= 1;
-    }
+function sz_readBits(reader, count) {
+  const bits = [];
+  let value = 0;
+  for (let i = 0; i < count; i++) {
+    if (i % 8 === 0) value = sz_readByte(reader);
+    bits.push((value & (0x80 >> (i % 8))) !== 0);
   }
-  if (readCrcs) {
-    for (let i = 0; i < definedCount; i++) sz_skip(reader, 4); // uint32 CRC
-  }
-  return definedCount;
+  return bits;
+}
+
+// Reads a CRC list and returns which items have one.
+function sz_readDigests(reader, count) {
+  const allDefined = sz_readByte(reader) !== 0;
+  const defined = allDefined ? new Array(count).fill(true) : sz_readBits(reader, count);
+  sz_skip(reader, 4 * defined.filter(Boolean).length); // uint32 CRC
+  return defined;
 }
 
 // ---------------------------------------------------------------------------
@@ -2106,7 +1538,7 @@ function sz_parseEncodedHeaderInfo(reader) {
         if (subId === 0x09) { // kSize
           for (let i = 0; i < numPackStreams; i++) packSizes.push(sz_readNumber(reader));
         } else if (subId === 0x0A) { // kCRC
-          sz_skipBoolVector(reader, numPackStreams, true);
+          sz_readDigests(reader, numPackStreams);
         } else {
           const size = sz_readNumber(reader);
           sz_skip(reader, size);
@@ -2162,11 +1594,11 @@ function sz_parseEncodedHeaderInfo(reader) {
       while (true) {
         const subId = sz_readByte(reader);
         if (subId === 0x00) break;
-        if (subId === 0x0A) { sz_skipBoolVector(reader, numFolders, true); }
+        if (subId === 0x0A) { sz_readDigests(reader, numFolders); }
         else { const size = sz_readNumber(reader); sz_skip(reader, size); }
       }
     } else if (id === 0x08) { // kSubStreamsInfo
-      sz_skipSubStreamsInfo(reader, numFolders, []);
+      sz_parseSubStreamsInfo(reader, Array.from({ length: numFolders }, () => ({})));
     } else {
       throw new Error(`unknown-encoded-section-${id}`);
     }
@@ -2181,287 +1613,6 @@ function sz_parseEncodedHeaderInfo(reader) {
     coders: allCoders,
     unpackSizes: allUnpackSizes,
   };
-}
-
-// ---------------------------------------------------------------------------
-// RAR5 PBKDF2-HMAC-SHA256 key derivation for encrypted headers.
-// Matches nzbdav's GenerateRarPbkdf2Key and GetRar5AesParams.
-// Returns array of 3 derived 32-byte values:
-//   [0] = AES key, [1] = extra data, [2] = password check material
-// ---------------------------------------------------------------------------
-function deriveRar5Key(password, salt, iterations) {
-  const hmac = crypto.createHmac('sha256', Buffer.from(password, 'utf8'));
-  let block = hmac.update(salt).digest();
-  const finalHash = Buffer.from(block);
-
-  const rounds = [iterations, 17, 17];
-  const results = [];
-
-  for (let x = 0; x < 3; x++) {
-    for (let i = 1; i < rounds[x]; i++) {
-      block = crypto.createHmac('sha256', Buffer.from(password, 'utf8')).update(block).digest();
-      for (let j = 0; j < finalHash.length; j++) {
-        finalHash[j] ^= block[j];
-      }
-    }
-    results.push(Buffer.from(finalHash));
-  }
-
-  return results;
-}
-
-// ---------------------------------------------------------------------------
-// Decrypt RAR5 encrypted headers from the buffer.
-// After the Archive Encryption Header, each subsequent header is preceded by
-// a 16-byte AES IV. The encrypted header data is aligned to 16-byte blocks.
-// We decrypt one header at a time, reassembling the plaintext stream.
-// ---------------------------------------------------------------------------
-function decryptRar5Headers(buffer, startOffset, aesKey) {
-  const chunks = [];
-  let pos = startOffset;
-
-  // Each encrypted header block: [16-byte IV] [encrypted data aligned to 16 bytes]
-  // We decrypt, parse one header to find its actual size, collect it, then advance to next.
-  while (pos + 32 <= buffer.length) { // need at least IV(16) + one AES block(16)
-    const iv = buffer.subarray(pos, pos + 16);
-    pos += 16;
-
-
-    // Remaining encrypted data from this point
-    const remaining = buffer.length - pos;
-    if (remaining < 16) break;
-
-    // We don't know the exact encrypted block size, so decrypt all remaining
-    // aligned data and parse the header from the plaintext to find its size.
-    const alignedLen = remaining - (remaining % 16);
-    const encData = buffer.subarray(pos, pos + alignedLen);
-
-    let decrypted;
-    try {
-      const decipher = crypto.createDecipheriv('aes-256-cbc', aesKey, iv);
-      decipher.setAutoPadding(false);
-      decrypted = Buffer.concat([decipher.update(encData), decipher.final()]);
-    } catch (_) {
-      break;
-    }
-
-    // Parse actual header size from decrypted data
-    if (decrypted.length < 7) break;
-    let dPos = 4; // skip CRC
-
-    const sizeRes = readRar5Vint(decrypted, dPos);
-    if (!sizeRes || sizeRes.value === 0) break;
-    const headerSize = sizeRes.value;
-    dPos += sizeRes.bytes;
-
-    const typeRes = readRar5Vint(decrypted, dPos);
-    if (!typeRes) break;
-    const headerType = typeRes.value;
-    if (headerType < 1 || headerType > 5) break;
-
-    // The header block is: CRC(4) + sizeVint(sizeRes.bytes) + headerData(headerSize)
-    // Data area for service/file headers is NOT included in encrypted header blocks
-    // (data areas are separately encrypted with per-file IVs)
-    const headerBlockSize = 4 + sizeRes.bytes + headerSize;
-    if (headerBlockSize > decrypted.length) break;
-
-    chunks.push(decrypted.subarray(0, headerBlockSize));
-
-    // End of archive
-    if (headerType === 5) break;
-
-    // Advance pos in original buffer past the encrypted header data.
-    // The encrypted header size is headerBlockSize rounded up to 16 bytes.
-    const encBlockSize = headerBlockSize + ((16 - (headerBlockSize % 16)) % 16);
-    pos += encBlockSize;
-
-    // If this header has a data area (file content), it follows as a separate
-    // encrypted block: [IV(16)] [encrypted data]. We need to skip over it.
-    // Parse the header's flags and data size to determine how much to skip.
-    let hdrPos = 4 + sizeRes.bytes; // past CRC + headerSize vint
-    hdrPos += typeRes.bytes; // past type
-    const hdrFlagsRes = readRar5Vint(decrypted, hdrPos);
-    if (hdrFlagsRes) {
-      const hdrFlags = hdrFlagsRes.value;
-      hdrPos += hdrFlagsRes.bytes;
-      const hdrHasExtra = (hdrFlags & 0x0001) !== 0;
-      const hdrHasData = (hdrFlags & 0x0002) !== 0;
-      if (hdrHasExtra) {
-        const r = readRar5Vint(decrypted, hdrPos);
-        if (r) hdrPos += r.bytes;
-      }
-      if (hdrHasData) {
-        const r = readRar5Vint(decrypted, hdrPos);
-        if (r && r.value > 0) {
-          // Skip file data area between encrypted headers.
-          // File data is NOT header-encrypted (it's raw or per-file encrypted).
-          // Just skip dataSize bytes (no IV prefix, no padding needed for raw data).
-          const dataSize = r.value;
-          if (process.env.DEBUG_RAR5_DECRYPT) console.log(`[RAR5-DECRYPT] skip data: dataSize=${dataSize} newPos=${pos+dataSize} bufLen=${buffer.length}`);
-          pos += dataSize;
-        }
-      }
-    }
-  }
-
-  if (chunks.length === 0) return null;
-  return Buffer.concat(chunks);
-}
-
-// ---------------------------------------------------------------------------
-// RAR3 AES-128-CBC decryption for encrypted headers.
-// Key derivation: iterative SHA-1 over (password_utf16le + salt + counter)
-// for 262144 rounds, producing a 16-byte AES key and 16-byte IV.
-// ---------------------------------------------------------------------------
-function deriveRar3Key(password, salt) {
-  // Exact match of nzbdav's GetRar3AesParams / SharpCompress CryptKey3:
-  // 1. Password → wide chars (each UTF-8 byte becomes [byte, 0x00])
-  // 2. Salt appended to raw password bytes
-  // 3. Build one large buffer with all 262144 rounds concatenated
-  // 4. SHA-1 hash the full buffer; IV bytes captured at intervals
-  // 5. Key extracted from digest with byte-order rearrangement
-
-  const passwordBytes = Buffer.from(password, 'utf8');
-  const rawLength = 2 * password.length;
-  const rawPassword = Buffer.alloc(rawLength + 8);
-  for (let i = 0; i < password.length; i++) {
-    rawPassword[i * 2] = passwordBytes[i];
-    rawPassword[i * 2 + 1] = 0;
-  }
-  salt.copy(rawPassword, rawLength);
-
-  const numRounds = 1 << 18; // 262144
-  const blockSize = rawPassword.length + 3;
-  const ivBuf = Buffer.alloc(16, 0);
-
-  // Build the full data buffer: each round = rawPassword + 3-byte counter
-  const data = Buffer.alloc(blockSize * numRounds);
-  for (let i = 0; i < numRounds; i++) {
-    const offset = i * blockSize;
-    rawPassword.copy(data, offset);
-    data[offset + rawPassword.length] = i & 0xFF;
-    data[offset + rawPassword.length + 1] = (i >> 8) & 0xFF;
-    data[offset + rawPassword.length + 2] = (i >> 16) & 0xFF;
-
-    // Every (numRounds / 16) rounds, hash data[0..(i+1)*blockSize] for IV byte
-    if (i % (numRounds / 16) === 0) {
-      const digest = crypto.createHash('sha1').update(data.subarray(0, (i + 1) * blockSize)).digest();
-      ivBuf[i / (numRounds / 16)] = digest[19];
-    }
-  }
-
-  // Final hash of the full buffer
-  const digest = crypto.createHash('sha1').update(data).digest();
-
-  // Key extraction: big-endian to little-endian byte rearrangement within 4-byte groups
-  const key = Buffer.alloc(16);
-  for (let i = 0; i < 4; i++) {
-    for (let j = 0; j < 4; j++) {
-      key[i * 4 + j] = (
-        (
-          ((digest[i * 4] * 0x1000000) & 0xff000000)
-          | ((digest[i * 4 + 1] * 0x10000) & 0xff0000)
-          | ((digest[i * 4 + 2] * 0x100) & 0xff00)
-          | (digest[i * 4 + 3] & 0xff)
-        ) >>> (j * 8)
-      ) & 0xFF;
-    }
-  }
-
-  return { key, iv: ivBuf };
-}
-
-function decryptRar3Header(encryptedData, password, salt) {
-  const { key, iv } = deriveRar3Key(password, salt);
-  const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
-  decipher.setAutoPadding(false);
-  return Buffer.concat([decipher.update(encryptedData), decipher.final()]);
-}
-
-// Parse decrypted RAR4 header data (after AES decryption of encrypted headers).
-// The decrypted data starts directly with header blocks (no RAR signature).
-function inspectRar4DecryptedHeaders(buffer, sampleEntries) {
-  let offset = 0;
-  let storedDetails = null;
-  let nestedArchiveCount = 0;
-  let playableEntryFound = false;
-
-  while (offset + 7 <= buffer.length) {
-    const headerType = buffer[offset + 2];
-    const headerFlags = buffer.readUInt16LE(offset + 3);
-    const headerSize = buffer.readUInt16LE(offset + 5);
-
-    if (headerType < 0x72 || headerType > 0x7B) break;
-    if (headerSize < 7) break;
-    if (offset + headerSize > buffer.length) break;
-
-    let addSize = 0;
-    if ((headerFlags & 0x8000) && headerType !== 0x74) {
-      if (offset + 7 + 4 <= buffer.length) {
-        addSize = buffer.readUInt32LE(offset + 7);
-      }
-    }
-
-    if (headerType === 0x74) {
-      let pos = offset + 7;
-      if (pos + 11 > buffer.length) break;
-
-      const packSize = buffer.readUInt32LE(pos);
-      addSize = packSize;
-      pos += 4; // pack size
-      pos += 4; // unpacked size
-      pos += 1; // host OS
-      pos += 4; // file CRC
-      pos += 4; // file time
-      if (pos >= buffer.length) break;
-      pos += 1; // extraction version
-      const methodByte = buffer[pos]; pos += 1;
-      if (pos + 2 > buffer.length) break;
-      const nameSize = buffer.readUInt16LE(pos); pos += 2;
-      pos += 4; // attributes
-      if (headerFlags & 0x0100) {
-        if (pos + 8 > buffer.length) break;
-        const highPackSize = buffer.readUInt32LE(pos);
-        addSize += highPackSize * 4294967296;
-        pos += 8;
-      }
-      if (pos + nameSize > buffer.length) break;
-      const name = buffer.slice(pos, pos + nameSize).toString('utf8').replace(/\0/g, '');
-      recordSampleEntry(sampleEntries, name);
-      if (isIsoFileName(name)) {
-        return { status: 'rar-iso-image', details: { name, sampleEntries, decrypted: true } };
-      }
-      const encrypted = Boolean(headerFlags & 0x0004);
-      const solid = Boolean(headerFlags & 0x0010);
-      if (encrypted && solid) {
-        return { status: 'rar-solid-encrypted', details: { name, sampleEntries, decrypted: true } };
-      }
-      if (methodByte !== 0x30) {
-        return { status: 'rar-compressed', details: { name, method: methodByte, sampleEntries, decrypted: true } };
-      }
-
-      if (!storedDetails) storedDetails = { name, method: methodByte };
-      if (isVideoFileName(name)) playableEntryFound = true;
-      else if (isArchiveEntryName(name)) nestedArchiveCount += 1;
-      if (isDiscStructurePath(name)) {
-        return { status: 'rar-disc-structure', details: { name, sampleEntries, decrypted: true } };
-      }
-    }
-
-    offset += headerSize + addSize;
-  }
-
-  if (storedDetails) {
-    if (nestedArchiveCount > 0 && !playableEntryFound) {
-      return { status: 'rar-nested-archive', details: { nestedEntries: nestedArchiveCount, sampleEntries, decrypted: true } };
-    }
-    if (!playableEntryFound && sampleEntries.length > 0) {
-      return { status: 'rar-no-video', details: { ...storedDetails, sampleEntries, decrypted: true } };
-    }
-    return { status: 'rar-stored', details: { ...storedDetails, sampleEntries, decrypted: true } };
-  }
-
-  return { status: 'rar-header-not-found', details: { reason: 'no-file-entries-after-decrypt' } };
 }
 
 // ---------------------------------------------------------------------------
@@ -3288,17 +2439,6 @@ function buildFlagCounts(decisions, property) {
   return counts;
 }
 
-function pickRandomSubset(items, fraction) {
-  if (!Array.isArray(items) || items.length === 0) return [];
-  const desiredCount = Math.max(1, Math.ceil(items.length * fraction));
-  const shuffled = items.slice();
-  for (let i = shuffled.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-  }
-  return shuffled.slice(0, Math.min(desiredCount, shuffled.length));
-}
-
 function collectUniqueSegments(files) {
   const unique = [];
   const seen = new Set();
@@ -3390,5 +2530,7 @@ module.exports = {
   triageNzbs,
   closeSharedNntpPool,
   evictStaleSharedNntpPool,
+  // Exported for tests.
+  inspectArchiveBuffer,
 };
 

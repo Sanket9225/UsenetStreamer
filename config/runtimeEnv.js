@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { refreshSecrets } = require('../src/utils/logRedactor');
 
 // Allow overriding the configuration directory at runtime via ENV.
 // If CONFIG_DIR is set (and not empty), we resolve it relative to CWD; otherwise we fall back to this module's directory.
@@ -73,6 +74,8 @@ function applyRuntimeEnv() {
     process.env[key] = value;
   });
   appliedKeys = new Set(Object.keys(env));
+  // New or changed credentials must be masked in the logs from now on.
+  refreshSecrets();
 }
 
 function updateRuntimeEnv(updates) {

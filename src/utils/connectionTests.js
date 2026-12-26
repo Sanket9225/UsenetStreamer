@@ -10,6 +10,7 @@ const {
   validateNewznabSearch,
 } = require('../services/newznab');
 const { extractNewznabError } = require('../services/indexer');
+const { TMDB_HOSTS } = require('../services/tmdb');
 
 let NNTPClientCtor = null;
 try {
@@ -91,10 +92,10 @@ async function verifyNzbdavDiagnosticUpload({ baseUrl, apiKey, category }) {
   });
 
   if (response.status === 401 || response.status === 403) {
-    throw new Error('NZBDav rejected API key during diagnostic upload');
+    throw new Error('Infinidysk rejected API key during diagnostic upload');
   }
   if (response.status >= 500) {
-    throw new Error(`NZBDav returned status ${response.status} during diagnostic upload`);
+    throw new Error(`Infinidysk returned status ${response.status} during diagnostic upload`);
   }
 
   const payload = response.data || {};
@@ -110,7 +111,7 @@ async function verifyNzbdavDiagnosticUpload({ baseUrl, apiKey, category }) {
     }
   }
 
-  throw new Error(errorText || 'NZBDav rejected diagnostic NZB upload');
+  throw new Error(errorText || 'Infinidysk rejected diagnostic NZB upload');
 }
 
 function logNewznabDebug(message, context = null) {
@@ -217,14 +218,14 @@ async function testIndexerConnection(values) {
 
 async function testNzbdavConnection(values) {
   const baseUrl = sanitizeBaseUrl(values?.NZBDAV_URL || values?.NZBDAV_WEBDAV_URL);
-  if (!baseUrl) throw new Error('NZBDav URL is required');
+  if (!baseUrl) throw new Error('Infinidysk URL is required');
   const apiKey = (values?.NZBDAV_API_KEY || '').trim();
-  if (!apiKey) throw new Error('NZBDav API key is required');
+  if (!apiKey) throw new Error('Infinidysk API key is required');
   const webdavUrl = sanitizeBaseUrl(values?.NZBDAV_WEBDAV_URL || values?.NZBDAV_URL);
   const webdavUser = (values?.NZBDAV_WEBDAV_USER || '').trim();
   const webdavPass = (values?.NZBDAV_WEBDAV_PASS || '').trim();
-  if (!webdavUrl) throw new Error('NZBDav WebDAV URL is required');
-  if (!webdavUser || !webdavPass) throw new Error('NZBDav WebDAV username/password are required');
+  if (!webdavUrl) throw new Error('Infinidysk WebDAV URL is required');
+  if (!webdavUser || !webdavPass) throw new Error('Infinidysk WebDAV username/password are required');
   const timeout = 8000;
 
   try {
@@ -431,9 +432,9 @@ async function testTmdbConnection(values) {
   
   try {
     // Test the API key by fetching configuration
-    const response = await axios.request({
+    const fetchConfiguration = (host) => axios.request({
       method: 'GET',
-      url: 'https://api.themoviedb.org/3/configuration',
+      url: `https://${host}/3/configuration`,
       headers: {
         'Authorization': `Bearer ${apiKey}`,
         'Accept': 'application/json',
@@ -441,6 +442,8 @@ async function testTmdbConnection(values) {
       timeout,
       validateStatus: () => true,
     });
+    const [host, otherHost] = TMDB_HOSTS;
+    const response = await fetchConfiguration(host).catch(() => fetchConfiguration(otherHost));
 
     if (response.status === 401) {
       throw new Error('Invalid API key: check your TMDb Read Access Token (v4 auth)');

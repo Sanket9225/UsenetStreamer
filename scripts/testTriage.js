@@ -203,7 +203,8 @@ function deriveTriageStatus(decision) {
 
   let status = 'blocked';
   if (decision?.decision === 'accept' && blockers.length === 0) {
-    const positiveFinding = archiveFindings.some((finding) => {
+    const archiveUnproven = warnings.includes('rar-m0-unverified');
+    const positiveFinding = !archiveUnproven && archiveFindings.some((finding) => {
       const label = String(finding?.status || '').toLowerCase();
       return label === 'rar-stored' || label === 'sevenzip-stored' || label === 'segment-ok';
     });
@@ -253,21 +254,8 @@ function collectArchiveSampleEntries(archiveFindings) {
 
 function deriveArchiveCheckStatus(decision, archiveFindings) {
   const archiveStatuses = (archiveFindings || []).map((finding) => String(finding?.status || '').toLowerCase());
-  const archiveFailureTokens = new Set([
-    'rar-compressed',
-    'rar-encrypted',
-    'rar-solid',
-    'sevenzip-unsupported',
-    'sevenzip-encrypted',
-    'archive-not-found',
-    'archive-no-segments',
-    'rar-insufficient-data',
-    'rar-header-not-found',
-    'rar-inconsistent-parts',
-  ]);
-  const passedArchiveCheck = archiveStatuses.some((status) => status === 'rar-stored' || status === 'sevenzip-signature-ok' || status === 'sevenzip-stored');
-  const failedArchiveCheck = (decision?.blockers || []).some((blocker) => archiveFailureTokens.has(blocker))
-    || archiveStatuses.some((status) => archiveFailureTokens.has(status));
+  const passedArchiveCheck = archiveStatuses.includes('rar-stored') || archiveStatuses.includes('sevenzip-stored');
+  const failedArchiveCheck = (decision?.blockers || []).some((blocker) => /^(?:rar|sevenzip|zip)-/.test(blocker));
 
   if (failedArchiveCheck) return 'failed';
   if (passedArchiveCheck) return 'passed';
@@ -279,8 +267,7 @@ function deriveMissingArticlesStatus(decision, archiveFindings) {
   const archiveStatuses = (archiveFindings || []).map((finding) => String(finding?.status || '').toLowerCase());
   const missingArticlesFailure = (decision?.blockers || []).includes('missing-articles')
     || archiveStatuses.includes('segment-missing');
-  const missingArticlesSuccess = archiveStatuses.includes('segment-ok')
-    || archiveStatuses.includes('sevenzip-untested');
+  const missingArticlesSuccess = archiveStatuses.includes('segment-ok');
 
   if (missingArticlesFailure) return 'failed';
   if (missingArticlesSuccess) return 'passed';

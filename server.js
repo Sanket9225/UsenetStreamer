@@ -1,5 +1,9 @@
 require('dotenv').config();
 
+// Before anything can log: masks API keys, passwords and tokens in all output.
+const { installLogRedaction } = require('./src/utils/logRedactor');
+installLogRedaction();
+
 // Global safety net: prevent unhandled errors from crashing the server.
 // This catches socket-level errors (e.g. NNTP TLS EACCES) that escape all other handlers.
 process.on('uncaughtException', (err) => {
@@ -63,6 +67,8 @@ const cache = require('./src/cache');
 const { ensureSharedSecret, ensureAdminSecret, ensureStreamToken, getEffectiveStreamToken } = require('./src/middleware/auth');
 const newznabService = require('./src/services/newznab');
 const easynewsService = require('./src/services/easynews');
+const { createSmartPlayRecovery } = require('./src/services/smartPlayRecovery');
+const { resolveDownloadRoute, fetchNzb } = require('./src/services/downloadRoute');
 const { toFiniteNumber, toPositiveInt, toBoolean, parseCommaList, parsePathList, normalizeSortMode, resolvePreferredLanguages, resolveLanguageLabel, resolveLanguageLabels, toSizeBytesFromGb, toSizeBytesFromMb, collectConfigValues, computeManifestUrl, stripTrailingSlashes, decodeBase64Value, deriveSortOrder } = require('./src/utils/config');
 const { normalizeReleaseTitle, parseRequestedEpisode, isVideoFileName, fileMatchesEpisode, normalizeNzbdavPath, inferMimeType, normalizeIndexerToken, nzbMatchesIndexer, cleanSpecialSearchTitle, parseFilterList, normalizeResolutionToken } = require('./src/utils/parsers');
 const { sanitizeErrorForClient, TRIAGE_FINAL_STATUSES, isTriageFinalStatus, buildStreamCacheKey, restoreTriageDecisions, extractTriageOverrides, sleep, annotateNzbResult, applyMaxSizeFilter, prepareSortedResults, getPreferredLanguageMatch, getPreferredLanguageMatches, triageStatusRank, buildTriageTitleMap, prioritizeTriageCandidates, triageDecisionsMatchStatuses, sanitizeDecisionForCache, serializeFinalNzbResults, restoreFinalNzbResults, safeStat, formatStreamTitle } = require('./src/utils/helpers');
@@ -495,6 +501,13 @@ adminApiRouter.get('/profiles', (req, res) => {
   });
 });
 
+// Results that were found, filtered and sorted with a profile's old settings.
+function forgetProfileResults(slug) {
+  cache.clearStreamCacheForProfile(slug);
+  backgroundTriage.closeProfileSessions(slug);
+  autoAdvanceQueue.closeProfileSessions(slug);
+}
+
 adminApiRouter.post('/profiles', (req, res) => {
   const body = req.body || {};
   const rawName = typeof body.name === 'string' ? body.name.trim() : '';
@@ -538,6 +551,8 @@ adminApiRouter.post('/profiles', (req, res) => {
   try {
     runtimeEnv.updateRuntimeEnv(updates);
     runtimeEnv.applyRuntimeEnv();
+    forgetProfileResults(newSlug);
+    if (editing && editingSlug !== newSlug) forgetProfileResults(editingSlug);
     res.json({ success: true, profile: profileManager.getProfiles().get(newSlug) || null });
   } catch (error) {
     console.error('[ADMIN] Failed to save profile', error);
@@ -560,6 +575,7 @@ adminApiRouter.delete('/profiles/:slug', (req, res) => {
   try {
     runtimeEnv.updateRuntimeEnv(updates);
     runtimeEnv.applyRuntimeEnv();
+    forgetProfileResults(slug);
     res.json({ success: true });
   } catch (error) {
     console.error('[ADMIN] Failed to delete profile', error);
@@ -1748,7 +1764,7 @@ async function streamHandler(req, res) {
 
     if (isNzbdavRequest) {
       if (effStreamingMode === 'native') {
-        res.status(400).json({ error: 'NZBDav catalog is only available in NZBDav mode.' });
+        res.status(400).json({ error: 'This catalog is only available in Infinidysk mode.' });
         return;
       }
 
@@ -1756,7 +1772,7 @@ async function streamHandler(req, res) {
       const historyMap = await nzbdavService.fetchCompletedNzbdavHistory([categoryForType], Math.max(50, NZBDAV_HISTORY_CATALOG_LIMIT || 50));
       const match = Array.from(historyMap.values()).find((entry) => String(entry.nzoId) === String(incomingNzbdavId));
       if (!match) {
-        res.status(404).json({ error: 'NZBDav history entry not found.' });
+        res.status(404).json({ error: 'Infinidysk history entry not found.' });
         return;
       }
 
@@ -1784,8 +1800,8 @@ async function streamHandler(req, res) {
       const streamUrl = `${addonBaseUrl}${tokenSegment}${profileSegment}/nzb/stream/${encodeStreamParams(baseParams)}/${encodedFilename}`;
 
       const stream = {
-        title: match.jobName || 'NZBDav Completed',
-        name: match.jobName || 'NZBDav Completed',
+        title: match.jobName || 'Completed NZB',
+        name: match.jobName || 'Completed NZB',
         url: streamUrl,
         behaviorHints: {
           notWebReady: true,
@@ -1988,6 +2004,7 @@ async function streamHandler(req, res) {
       tmdbMetadataPromise = tmdbService.getMetadataAndTitles({
         imdbId: incomingImdbId,
         type,
+        requestedEpisode,
       }).then((result) => {
         if (result) {
           console.log('[TMDB] Retrieved metadata', {
@@ -3103,10 +3120,13 @@ async function streamHandler(req, res) {
     // a Korean film). Also pass TMDb runtime so bitrate can be derived from
     // file_size * 8 / runtime — the only way Max-Bitrate filter and Bitrate
     // sort key produce useful results (release names rarely carry explicit
-    // bitrate tokens).
-    const annotateContext = {
+    // bitrate tokens). Cached results come without a TMDb lookup, so they bring
+    // the context they were annotated with.
+    const annotateContext = cachedSearchMeta?.annotateContext || {
+      isSeries: type === 'series',
       originalLanguage: tmdbMetadata?.originalLanguage || null,
       runtimeMinutes: tmdbMetadata?.runtimeMinutes || null,
+      seasonRuntimeMinutes: tmdbMetadata?.seasonRuntimeMinutes || null,
     };
     finalNzbResults = finalNzbResults.map((result, index) => annotateNzbResult(result, index, annotateContext));
 
@@ -3286,7 +3306,7 @@ async function streamHandler(req, res) {
       //   indexer: result.indexer,
       //   resolution: result.resolution || result.release?.resolution || null,
       //   sizeGb: result.size ? (result.size / (1024 * 1024 * 1024)).toFixed(2) : null,
-      //   languages: result.release?.languages || [],
+      //   languages: result.languages || [],
       //   indexerLanguage: result.language || null,
       //   preferredMatches: resolvedPreferredLanguages.length > 0 ? getPreferredLanguageMatches(result, resolvedPreferredLanguages) : [],
       // }));
@@ -3645,6 +3665,7 @@ async function streamHandler(req, res) {
         triageDecisionsSnapshot: cacheReadyDecisionEntries,
         movieTitle: movieTitle || null,
         releaseYear: releaseYear || null,
+        annotateContext,
       }
       : null;
 
@@ -3665,7 +3686,7 @@ async function streamHandler(req, res) {
       const sizeInGB = result.size ? (result.size / 1073741824).toFixed(2) : null;
       const sizeString = sizeInGB ? `${sizeInGB} GB` : 'Size Unknown';
       const releaseInfo = result.release || {};
-      const releaseLanguages = Array.isArray(releaseInfo.languages) ? releaseInfo.languages : [];
+      const releaseLanguages = result.languages || releaseInfo.languages || [];
       const releaseLanguageLabels = resolveLanguageLabels(releaseLanguages);
       const sourceLanguage = result.language || null;
       const sourceLanguageLabel = resolveLanguageLabel(sourceLanguage);
@@ -3769,19 +3790,8 @@ async function streamHandler(req, res) {
 
       const archiveFindings = triageInfo?.archiveFindings || [];
       const archiveStatuses = archiveFindings.map((finding) => String(finding?.status || '').toLowerCase());
-      const archiveFailureTokens = new Set([
-        'rar-compressed',
-        'rar-encrypted',
-        'rar-solid',
-        'sevenzip-unsupported',
-        'archive-not-found',
-        'archive-no-segments',
-        'rar-insufficient-data',
-        'rar-header-not-found',
-      ]);
-      const passedArchiveCheck = archiveStatuses.some((status) => status === 'rar-stored' || status === 'sevenzip-signature-ok');
-      const failedArchiveCheck = (triageInfo?.blockers || []).some((blocker) => archiveFailureTokens.has(blocker))
-        || archiveStatuses.some((status) => archiveFailureTokens.has(status));
+      const passedArchiveCheck = archiveStatuses.includes('rar-stored') || archiveStatuses.includes('sevenzip-stored');
+      const failedArchiveCheck = (triageInfo?.blockers || []).some((blocker) => /^(?:rar|sevenzip|zip)-/.test(blocker));
       let archiveCheckStatus = 'not-run';
       if (triageInfo) {
         if (failedArchiveCheck) archiveCheckStatus = 'failed';
@@ -3791,8 +3801,7 @@ async function streamHandler(req, res) {
 
       const missingArticlesFailure = (triageInfo?.blockers || []).includes('missing-articles')
         || archiveStatuses.includes('segment-missing');
-      const missingArticlesSuccess = archiveStatuses.includes('segment-ok')
-        || archiveStatuses.includes('sevenzip-untested');
+      const missingArticlesSuccess = archiveStatuses.includes('segment-ok');
       let missingArticlesStatus = 'not-run';
       if (triageInfo) {
         if (missingArticlesFailure) missingArticlesStatus = 'failed';
@@ -4100,7 +4109,7 @@ async function streamHandler(req, res) {
         // plain HTTP, fall back to the indexer's direct HTTPS link (Stremio refuses
         // to play HTTP addon URLs).
         const nativeNzbUrl = /^https:/i.test(addonBaseUrl)
-          ? `${addonBaseUrl}${ADDON_STREAM_TOKEN ? `/${ADDON_STREAM_TOKEN}` : ''}/nzb/fetch/${encodeStreamParams(new URLSearchParams({ downloadUrl: result.downloadUrl, filename: result.title || '' }))}`
+          ? `${addonBaseUrl}${ADDON_STREAM_TOKEN ? `/${ADDON_STREAM_TOKEN}` : ''}/nzb/fetch/${encodeStreamParams(new URLSearchParams({ downloadUrl: result.downloadUrl, filename: result.title || '', indexerId: result.indexerId || result.indexer || '' }))}`
           : result.downloadUrl;
         stream = {
           name: formattedName,
@@ -4469,6 +4478,7 @@ async function streamHandler(req, res) {
             title: r.title,
             category: categoryForType,
             size: r.size,
+            indexerId: r.indexerId || r.indexer || null,
             triageStatus: decision?.status || 'not-run',
           };
         });
@@ -4668,6 +4678,25 @@ function isStreamStartRequest(req) {
   return Boolean(m) && Number(m[1]) === 0;
 }
 
+// Runs the stream list for a title outside a request, health check included.
+async function listStreams({ type, id, profileName }) {
+  let payload = null;
+  const res = {
+    status() { return this; },
+    json(body) { payload = body; return this; },
+  };
+  await streamHandler({ params: { type, id }, query: {}, headers: {}, profileName }, res);
+  // The health check starts in a setImmediate once the list has been sent.
+  await new Promise((resolve) => setImmediate(resolve));
+  return payload?.streams || [];
+}
+
+const smartPlayRecovery = createSmartPlayRecovery({
+  listStreams,
+  getSession: (contentKey) => backgroundTriage.getSession(contentKey),
+  decodeParams: decodeStreamParams,
+});
+
 // --- Smart Play endpoint ---
 // When user clicks Smart Play, wait for the first healthy NZB from the background triage session,
 // then proxy the stream. If that stream fails, try the next auto-advance automatically.
@@ -4691,12 +4720,31 @@ async function handleSmartPlay(req, res) {
   const requestedEpisode = parseRequestedEpisode(type, id, req.query || {});
 
   try {
-    // Look up the background triage session
+    const isStart = isStreamStartRequest(req);
     let bgSession = backgroundTriage.getSession(contentKey);
+    if (!bgSession && !smartPlayRecovery.getTarget(contentKey)) {
+      if (!isStart && !smartPlayRecovery.isRunning(contentKey)) {
+        // The player is in the middle of a file that is no longer known, and a
+        // new pick may be another file. An error makes it start over.
+        console.warn(`[SMART-PLAY] Session for ${contentKey} is gone; the player has to start over`);
+        res.status(502).json({ error: 'Smart Play session expired, start playback again' });
+        return;
+      }
+      console.log(`[SMART-PLAY] No session for ${contentKey}, building the stream list again`);
+      await smartPlayRecovery.recover(contentKey, { type, id, profileName: req.profileName });
+      bgSession = backgroundTriage.getSession(contentKey);
+    }
+
+    if (bgSession && isStart) smartPlayRecovery.forgetTarget(contentKey);
+    const target = smartPlayRecovery.getTarget(contentKey);
+    if (target) {
+      req.query = { ...target, contentKey };
+      return await handleNzbdavStream(req, res);
+    }
     if (!bgSession) {
-      // No background session — fall through to regular stream handler
-      console.warn(`[SMART-PLAY] No background session found for ${contentKey}, falling back to regular stream`);
-      return handleNzbdavStream(req, res);
+      const error = new Error('No playable release found');
+      error.isNzbdavFailure = true;
+      throw error;
     }
 
     console.log(`[SMART-PLAY] Waiting for ready NZB for ${contentKey}...`);
@@ -5076,6 +5124,7 @@ async function handleNzbdavStream(req, res) {
         requestedEpisode,
         existingSlot: existingSlotHint,
         inlineCachedEntry: inlineEasynewsEntry,
+        indexerId: req.query.indexerId || null,
       })
     );
 
@@ -5158,6 +5207,7 @@ async function handleNzbdavStream(req, res) {
                 requestedEpisode,
                 existingSlot,
                 inlineCachedEntry: cachedEntry,
+                indexerId: autoAdvanceSlot.indexerId || null,
               })
             );
           }
@@ -5264,11 +5314,13 @@ async function handleNzbFetch(req, res) {
     if (cachedEntry?.payloadBuffer) {
       buffer = cachedEntry.payloadBuffer; // reuse verified payload — no re-download
     } else {
-      const response = await axios.get(decoded.downloadUrl, {
+      const route = resolveDownloadRoute({ indexerId: decoded.indexerId, downloadUrl: decoded.downloadUrl });
+      const response = await fetchNzb(decoded.downloadUrl, route, {
         responseType: 'arraybuffer',
         timeout: 30000,
         maxRedirects: 5,
-        validateStatus: (status) => status >= 200 && status < 400,
+        headers: { 'User-Agent': route.userAgent },
+        validateStatus: (status) => status >= 200 && status < 300,
       });
       buffer = Buffer.from(response.data);
     }
