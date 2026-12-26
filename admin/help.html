@@ -244,6 +244,7 @@
             <li class="toc-section-title">Setup</li>
             <li><a href="#nzbdav">Infinidysk</a></li>
             <li><a href="#metadata">Metadata (TMDb / TVDB)</a></li>
+            <li><a href="#daily-shows">Daily Shows</a></li>
             <li><a href="#tokens">Tokens &amp; Security</a></li>
           </ul>
         </div>
@@ -566,6 +567,16 @@
           <p><strong>TMDb Search Mode</strong> — controls which title variants are used for searches. <em>All</em> tries every known title (English + regional). <em>Primary only</em> uses just the main title — faster but may miss regional releases.</p>
           <p><strong>TMDb Additional Languages</strong> — lets the addon search using titles in additional languages. Useful if you watch content where the native-language title returns better results on your indexers.</p>
           <div class="warn-box"><strong>Note:</strong> Metadata API keys are free but you must register on each site to get one. Without them the addon still searches using the IDs Stremio provides, but it won't fetch additional title variants or localized titles — meaning some indexers may return fewer or no results for that content.</div>
+        </section>
+
+        <hr class="section-divider" />
+
+        <!-- Daily shows -->
+        <section class="card help-section" id="daily-shows">
+          <h2>Daily &amp; Late-Night Shows</h2>
+          <p>Stremio asks for a season and an episode, but talk shows, news, soaps, quiz shows and wrestling are released under the day they aired: <em>The Tonight Show</em> S14E42 is <code>Jimmy.Fallon.2026.12.16</code>. For these shows the addon looks up the air date and searches for it as well.</p>
+          <p>It works without TMDb or TVDB keys. Shows are recognized by their genre, or because they air all year round. Any other episode is only searched by its air date when the normal search finds nothing.</p>
+          <p><strong>More Daily Shows</strong> — if a show is missed, add its IMDb ID: the number in the address of its page on imdb.com, such as <code>tt0115147</code>.</p>
         </section>
 
         <hr class="section-divider" />

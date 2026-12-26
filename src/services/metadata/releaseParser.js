@@ -385,6 +385,7 @@ function parseReleaseMetadata(title) {
     seasonCount: Array.isArray(parsed.seasons) ? parsed.seasons.length : 0,
     episodeCount: Array.isArray(parsed.episodes) ? parsed.episodes.length : 0,
     year: parsedYear,
+    airDate: parsed.date || null, // YYYY-MM-DD, for releases named by day
     complete: parsed.complete || false,
     proper: parsed.proper || false,
     repack: parsed.repack || false,

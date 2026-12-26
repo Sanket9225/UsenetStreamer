@@ -331,6 +331,9 @@ async function getDetails(tmdbId, mediaType, language) {
       originalLanguage: data.original_language,
       releaseYear: (data.release_date || data.first_air_date || '').substring(0, 4),
       runtimeMinutes,
+      // The kind of show, such as "Talk Show" or "Soap". Movies have no `type`.
+      genres: [data.type, ...(data.genres || []).map((genre) => genre.name)].filter(Boolean),
+      seasonSizes: new Map((data.seasons || []).map((season) => [season.season_number, season.episode_count])),
       alternativeTitles: [],
       translations: [],
     };
@@ -499,32 +502,35 @@ async function searchByTitle({ title, type, year = null }) {
 }
 
 /**
- * Runtimes of one season. TMDb leaves a show's own `episode_run_time` empty for
- * nearly every series, but the episodes have theirs.
- * @returns {Promise<Map<number, number>|null>} minutes by episode number
+ * Runtimes and air dates of one season. TMDb leaves a show's own
+ * `episode_run_time` empty for nearly every series, but the episodes have theirs.
+ * @returns {Promise<{runtimes: Map<number, number>, airDates: Map<number, string>}|null>}
+ *   minutes and dates (YYYY-MM-DD) by episode number
  */
-async function getSeasonRuntimes(tmdbId, seasonNumber) {
-  const cacheKey = `season-runtimes:${tmdbId}:${seasonNumber}`;
+async function getSeasonEpisodes(tmdbId, seasonNumber) {
+  const cacheKey = `season-episodes:${tmdbId}:${seasonNumber}`;
   const cached = getFromCache(cacheKey);
   if (cached) return cached;
 
   const data = await tmdbRequest(`/tv/${tmdbId}/season/${seasonNumber}`);
-  const episodes = new Map();
-  (data?.episodes || []).forEach(({ episode_number: number, runtime }) => {
-    if (Number.isFinite(runtime) && runtime > 0) episodes.set(number, runtime);
+  const runtimes = new Map();
+  const airDates = new Map();
+  (data?.episodes || []).forEach(({ episode_number: number, runtime, air_date: airDate }) => {
+    if (Number.isFinite(runtime) && runtime > 0) runtimes.set(number, runtime);
+    if (airDate) airDates.set(number, airDate);
   });
-  const result = episodes.size > 0 ? episodes : null;
+  const result = runtimes.size > 0 || airDates.size > 0 ? { runtimes, airDates } : null;
   setInCache(cacheKey, result);
   return result;
 }
 
 // Minutes of the requested episode and of its season. An episode TMDb has no
 // runtime for yet gets the median of its season.
-function summarizeSeasonRuntimes(episodes, episodeNumber) {
-  if (!episodes) return {};
-  const sorted = [...episodes.values()].sort((a, b) => a - b);
+function summarizeSeasonRuntimes(runtimes, episodeNumber) {
+  if (!runtimes || runtimes.size === 0) return {};
+  const sorted = [...runtimes.values()].sort((a, b) => a - b);
   return {
-    runtimeMinutes: episodes.get(episodeNumber) ?? sorted[Math.floor(sorted.length / 2)],
+    runtimeMinutes: runtimes.get(episodeNumber) ?? sorted[Math.floor(sorted.length / 2)],
     seasonRuntimeMinutes: sorted.reduce((sum, minutes) => sum + minutes, 0),
   };
 }
@@ -535,7 +541,8 @@ function summarizeSeasonRuntimes(episodes, episodeNumber) {
  * @param {string} options.imdbId - IMDb ID
  * @param {string} options.type - 'movie' or 'series'
  * @param {{season: number, episode: number}} [options.requestedEpisode]
- * @returns {Promise<object>} - { tmdbId, mediaType, originalTitle, titles: [{language, title, year}], year }
+ * @returns {Promise<object>} - { tmdbId, mediaType, originalTitle, titles: [{language, title, year}], year,
+ *   airDate, genres, seasonSizes, alternativeTitles }; `airDate` is the requested episode's
  */
 async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = null }) {
   if (!isConfigured()) {
@@ -557,6 +564,9 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
   let originalLanguage = null;
   let releaseYear = null;
   let runtimeMinutes = null;
+  let genres = [];
+  let seasonSizes = new Map();
+  let alternativeTitles = [];
 
   if (usingImdb && !resolvedTmdbId) {
     // Step 1: Find TMDb ID from IMDb ID
@@ -588,25 +598,26 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
   }
 
   // Runs next to the title requests below, so it adds no waiting time.
-  const seasonRuntimesPromise = mediaType === 'tv' && Number.isFinite(requestedEpisode?.season)
-    ? getSeasonRuntimes(resolvedTmdbId, requestedEpisode.season).catch((error) => {
-      console.warn(`[TMDB] Season runtime lookup failed for ${resolvedTmdbId}:`, error.message);
+  const seasonEpisodesPromise = mediaType === 'tv' && Number.isFinite(requestedEpisode?.season)
+    ? getSeasonEpisodes(resolvedTmdbId, requestedEpisode.season).catch((error) => {
+      console.warn(`[TMDB] Season lookup failed for ${resolvedTmdbId}:`, error.message);
       return null;
     })
     : null;
 
-  // Ensure runtime is fetched even on the IMDb-resolution path. findByExternalId
-  // doesn't return runtime; a single getDetails(en-US) backfills it. The else
-  // branch above already called getDetails so this is a cache hit there.
-  if (runtimeMinutes === null) {
-    try {
-      const details = await getDetails(resolvedTmdbId, mediaType, 'en-US');
-      if (details && Number.isFinite(details.runtimeMinutes)) {
-        runtimeMinutes = details.runtimeMinutes;
-      }
-    } catch (error) {
-      console.warn(`[TMDB] Runtime backfill failed for ${resolvedTmdbId}:`, error.message);
+  // findByExternalId returns only the title, language and year; a single
+  // getDetails(en-US) backfills the rest. The else branch above already called
+  // getDetails so this is a cache hit there.
+  try {
+    const details = await getDetails(resolvedTmdbId, mediaType, 'en-US');
+    if (runtimeMinutes === null && Number.isFinite(details?.runtimeMinutes)) {
+      runtimeMinutes = details.runtimeMinutes;
     }
+    genres = details?.genres || genres;
+    seasonSizes = details?.seasonSizes || seasonSizes;
+    alternativeTitles = (details?.alternativeTitles || []).map((entry) => entry.title).filter(Boolean);
+  } catch (error) {
+    console.warn(`[TMDB] Details backfill failed for ${resolvedTmdbId}:`, error.message);
   }
   const titles = [];
   const seenTitles = new Set();
@@ -698,7 +709,8 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
     console.log(`[TMDB] Added original title: "${originalTitle}"`);
   }
 
-  const seasonRuntimes = summarizeSeasonRuntimes(await seasonRuntimesPromise, requestedEpisode?.episode);
+  const seasonEpisodes = await seasonEpisodesPromise;
+  const seasonRuntimes = summarizeSeasonRuntimes(seasonEpisodes?.runtimes, requestedEpisode?.episode);
   runtimeMinutes = seasonRuntimes.runtimeMinutes ?? runtimeMinutes;
   if (runtimeMinutes) {
     console.log(`[TMDB] Runtime for ${resolvedTmdbId}: ${runtimeMinutes} min`);
@@ -712,6 +724,10 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
     year: releaseYear,
     runtimeMinutes,
     seasonRuntimeMinutes: seasonRuntimes.seasonRuntimeMinutes ?? null,
+    airDate: seasonEpisodes?.airDates.get(requestedEpisode?.episode) || null,
+    genres,
+    seasonSizes,
+    alternativeTitles,
     titles,
   };
 }

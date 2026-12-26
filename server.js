@@ -107,6 +107,7 @@ const nzbdavService = require('./src/services/nzbdav');
 const specialMetadata = require('./src/services/specialMetadata');
 const tmdbService = require('./src/services/tmdb');
 const tvdbService = require('./src/services/tvdb');
+const airDates = require('./src/services/airDates');
 const animeDatabase = require('./src/services/animeDatabase');
 const autoAdvanceQueue = require('./src/services/autoAdvanceQueue');
 const backgroundTriage = require('./src/services/backgroundTriage');
@@ -262,6 +263,9 @@ adminApiRouter.get('/config', (req, res) => {
   }
   if (!values.TMDB_SEARCH_MODE) {
     values.TMDB_SEARCH_MODE = 'english_only';
+  }
+  if (!values.DAILY_SHOWS_ENABLED) {
+    values.DAILY_SHOWS_ENABLED = 'true';
   }
   // Populate derived sort order so dashboard reflects legacy NZB_SORT_MODE correctly
   if (!(values.NZB_SORT_ORDER || '').trim()) {
@@ -1309,6 +1313,8 @@ const ADMIN_CONFIG_KEYS = [
   'TMDB_SEARCH_MODE',
   'TVDB_ENABLED',
   'TVDB_API_KEY',
+  'DAILY_SHOWS_ENABLED',
+  'DAILY_SHOWS_IDS',
 ];
 
 ADMIN_CONFIG_KEYS.push('NEWZNAB_ENABLED', 'NEWZNAB_FILTER_NZB_ONLY', ...NEWZNAB_NUMBERED_KEYS);
@@ -2024,18 +2030,21 @@ async function streamHandler(req, res) {
       });
     }
 
+    const canSearchAirDate = airDates.isEnabled() && type === 'series' && Boolean(requestedEpisode)
+      && !isAnimeRequest && !isSpecialRequest;
+
     const needsCinemeta = !skipMetadataFetch && !shouldUseTmdb && (
       needsStrictSeriesTvdb
       || needsRelaxedMetadata
+      || canSearchAirDate
       || easynewsService.requiresCinemetaMetadata(isSpecialRequest)
     );
 
-    let cinemetaPromise = null;
-    if (needsCinemeta) {
-      const cinemetaPath = type === 'series' ? `series/${baseIdentifier}.json` : `${type}/${baseIdentifier}.json`;
-      const cinemetaUrl = `${CINEMETA_URL}/${cinemetaPath}`;
+    const fetchCinemeta = () => {
+      const cinemetaId = isAnimeRequest ? baseIdentifier : (incomingImdbId || baseIdentifier);
+      const cinemetaUrl = `${CINEMETA_URL}/${type}/${cinemetaId}.json`;
       console.log(`[CINEMETA] Starting Cinemeta fetch in background from ${cinemetaUrl}`);
-      cinemetaPromise = axios.get(cinemetaUrl, { timeout: 10000 })
+      return axios.get(cinemetaUrl, { timeout: 10000 })
         .then((response) => {
           const meta = response.data?.meta || null;
           if (meta) {
@@ -2057,10 +2066,11 @@ async function streamHandler(req, res) {
           return meta;
         })
         .catch((error) => {
-          console.warn(`[CINEMETA] Failed to fetch metadata for ${baseIdentifier}: ${error.message}`);
+          console.warn(`[CINEMETA] Failed to fetch metadata for ${cinemetaId}: ${error.message}`);
           return null;
         });
-    }
+    };
+    let cinemetaPromise = needsCinemeta ? fetchCinemeta() : null;
 
     const collectValues = (...extractors) => {
       const collected = [];
@@ -2208,7 +2218,7 @@ async function streamHandler(req, res) {
     if (!usingCachedSearchResults) {
       const searchPlans = [];
       const seenPlans = new Set();
-      const addPlan = (planType, { tokens = [], rawQuery = null, skipHydra = false } = {}) => {
+      const addPlan = (planType, { tokens = [], rawQuery = null, skipHydra = false, byAirDate = false } = {}) => {
         // Word-boundary normalization for the text query (q=): slash/backslash in
         // a title (e.g. "A/B") aren't word boundaries to indexers, so the
         // literal query misses dotted release names. Treat them as spaces — the
@@ -2219,12 +2229,13 @@ async function streamHandler(req, res) {
           rawQuery = String(rawQuery).replace(/[/\\]+/g, ' ').replace(/\s+/g, ' ').trim() || null;
         }
         const tokenList = [...tokens];
-        if (planType === 'tvsearch') {
+        if (planType === 'tvsearch' && !byAirDate) {
           if (seasonToken) tokenList.push(seasonToken);
           if (episodeToken) tokenList.push(episodeToken);
         }
         const normalizedTokens = tokenList.filter(Boolean);
-        const query = rawQuery ? rawQuery : normalizedTokens.join(' ');
+        // Prowlarr takes IDs and text in one line, so an ID plan with text needs both.
+        const query = [...normalizedTokens, rawQuery].filter(Boolean).join(' ');
         if (!query) {
           return false;
         }
@@ -2234,7 +2245,9 @@ async function streamHandler(req, res) {
         }
         seenPlans.add(planKey);
         const planRecord = { type: planType, query, rawQuery: rawQuery ? rawQuery : null, tokens: normalizedTokens, skipHydra: Boolean(skipHydra) };
-        if (strictTextMode && planType === 'search' && rawQuery && !isSpecialRequest) {
+        if (byAirDate) {
+          planRecord.byAirDate = true;
+        } else if (strictTextMode && planType === 'search' && rawQuery && !isSpecialRequest) {
           const strictPhrase = sanitizeStrictSearchPhrase(rawQuery);
           if (strictPhrase) {
             planRecord.strictMatch = true;
@@ -2309,6 +2322,20 @@ async function streamHandler(req, res) {
             _tmdbTitles: tmdbMetadata.titles, // Store for later use
           });
         }
+      }
+
+      const describeShow = () => ({
+        title: movieTitle,
+        imdbId: metaIds.imdb,
+        requestedEpisode,
+        tmdb: tmdbMetadata,
+        cinemeta: cinemetaMeta,
+        usesTmdbNumbering: /^tmdb:/i.test(id),
+      });
+      // Daily shows need the air date from Cinemeta, whose numbering players use.
+      if (canSearchAirDate && !cinemetaPromise && incomingImdbId
+        && (!tmdbMetadata || airDates.isDailyShow(describeShow()))) {
+        cinemetaPromise = fetchCinemeta();
       }
 
       // Wait for Cinemeta if applicable
@@ -2562,6 +2589,18 @@ async function streamHandler(req, res) {
         console.log(`${INDEXER_LOG_PREFIX} ${reason}; skipping text-based search`);
       }
 
+      const addAirDatePlans = () => {
+        const search = airDates.buildAirDateSearch(describeShow());
+        if (!search) return null;
+        console.log(`${INDEXER_LOG_PREFIX} Searching by air date`, { airDate: search.airDate, queries: search.queries });
+        const tvdbId = metaIds.tvdb || normalizeNumericId(cinemetaMeta?.tvdb_id);
+        const idToken = tvdbId ? `{TvdbId:${tvdbId}}` : metaIds.imdb && `{ImdbId:${metaIds.imdb}}`;
+        if (idToken) addPlan('tvsearch', { tokens: [idToken], rawQuery: search.dateQuery, byAirDate: true });
+        if (shouldAddTextSearch) search.queries.forEach((rawQuery) => addPlan('search', { rawQuery, byAirDate: true }));
+        return search;
+      };
+      let airDateSearch = canSearchAirDate && airDates.isDailyShow(describeShow()) ? addAirDatePlans() : null;
+
       if (INDEXER_MANAGER_INDEXERS) {
         console.log(`${INDEXER_LOG_PREFIX} Using configured indexers`, INDEXER_MANAGER_INDEXERS);
       } else {
@@ -2595,34 +2634,22 @@ async function streamHandler(req, res) {
         }
       }
 
-      // Start Easynews searches in parallel (one per query variant, results merged by guid)
-      let easynewsPromise = null;
+      // Start Easynews searches in parallel, one per query variant
+      const easynewsSearches = [];
+      const easynewsResultLists = [];
       let easynewsSearchStartTs = null;
-      if (easynewsSearchParams) {
-        const { queries, ...sharedParams } = easynewsSearchParams;
+      const startEasynewsSearches = ({ queries, ...sharedParams }) => {
         console.log(`[EASYNEWS] Starting ${queries.length} search(es) in parallel`);
         easynewsSearchStartTs = Date.now();
-        easynewsPromise = Promise.all(
-          queries.map((rawQuery) =>
-            easynewsService.searchEasynews({ ...sharedParams, rawQuery })
-              .catch((err) => {
-                console.warn('[EASYNEWS] Query failed:', rawQuery, err.message);
-                return [];
-              })
-          )
-        ).then((resultArrays) => {
-          const seen = new Set();
-          const merged = resultArrays.flat().filter((r) => {
-            if (!r?.guid || seen.has(r.guid)) return false;
-            seen.add(r.guid);
-            return true;
-          });
-          if (merged.length > 0) {
-            console.log('[EASYNEWS] Retrieved results', { count: merged.length, queries });
-          }
-          return merged;
+        queries.forEach((rawQuery) => {
+          const index = easynewsSearches.length;
+          easynewsSearches.push(easynewsService.searchEasynews({ ...sharedParams, rawQuery })
+            .then((results) => { easynewsResultLists[index] = results; })
+            .catch((err) => console.warn('[EASYNEWS] Query failed:', rawQuery, err.message)));
         });
-      }
+      };
+      if (easynewsSearchParams) startEasynewsSearches(easynewsSearchParams);
+      if (easynewsSearchParams && airDateSearch) startEasynewsSearches({ queries: airDateSearch.queries, airDateSearch });
 
       const deriveResultKey = (result) => {
         if (!result) return null;
@@ -2642,6 +2669,11 @@ async function streamHandler(req, res) {
       const planSummaries = [];
 
       const resultMatchesStrictPlan = (plan, item) => {
+        const releaseTitle = item?.title || item?.Title || '';
+        if (plan?.byAirDate) {
+          return airDates.isReleaseOfDay(releaseTitle, airDateSearch, { checkName: plan.type === 'search' });
+        }
+        if (airDateSearch && airDates.isReleaseOfOtherDay(releaseTitle, airDateSearch)) return false;
         const isTvdbPlan = Array.isArray(plan?.tokens) && plan.tokens.some(t => /^\{TvdbId:/i.test(t));
         // SceneNZBs rebranded to Treasure-Maps — match either name (some users
         // still carry the old display name, new adds use the new one).
@@ -2753,7 +2785,8 @@ async function streamHandler(req, res) {
           }
         }
         // For series: if the NZB has a year and we know the release year, reject on mismatch (±1 tolerance)
-        if (type === 'series' && Number.isFinite(releaseYear) && Number.isFinite(annotated?.year)) {
+        // unless that year is part of an air date.
+        if (type === 'series' && Number.isFinite(releaseYear) && Number.isFinite(annotated?.year) && !annotated.airDate) {
           if (Math.abs(Number(annotated.year) - Number(releaseYear)) > 1) {
             if (isNewznabDebugEnabled()) {
               console.log(`${INDEXER_LOG_PREFIX} Strict text match failed (series year mismatch)`, {
@@ -2880,137 +2913,152 @@ async function streamHandler(req, res) {
         });
       }
 
-      // Now execute remaining text-based search plans (exclude already-processed ID plans)
-      const remainingPlans = searchPlans.filter(p => !processedIdPlans.has(`${p.type}|${p.query}`));
-      console.log(`${INDEXER_LOG_PREFIX} Executing ${remainingPlans.length} text-based search plan(s)`);
-      const textSearchStartTs = Date.now();
-      const planExecutions = remainingPlans.map((plan) => {
-        console.log(`${INDEXER_LOG_PREFIX} Dispatching plan`, plan);
-        return Promise.allSettled([
-          executeManagerPlanWithBackoff(plan, effSkipManager),
-          executeNewznabPlan(plan),
-        ]).then((settled) => {
-          const managerSet = settled[0];
-          const newznabSet = settled[1];
-          const managerResults = managerSet?.status === 'fulfilled'
-            ? (Array.isArray(managerSet.value?.results) ? managerSet.value.results : (Array.isArray(managerSet.value) ? managerSet.value : []))
-            : [];
-          const newznabResults = newznabSet?.status === 'fulfilled'
-            ? (Array.isArray(newznabSet.value?.results) ? newznabSet.value.results : (Array.isArray(newznabSet.value) ? newznabSet.value : []))
-            : [];
-          // Only filter non-NZB URLs from direct Newznab results — managers (Hydra/Prowlarr)
-          // use their own URL formats that may not end in .nzb
-          const filteredNewznab = NEWZNAB_FILTER_NZB_ONLY
-            ? newznabResults.filter((item) => item && newznabService.isLikelyNzb(item.downloadUrl))
-            : newznabResults;
-          const combinedResults = [...managerResults, ...filteredNewznab];
-          const errors = [];
-          if (managerSet?.status === 'rejected') {
-            errors.push(`manager: ${managerSet.reason?.message || managerSet.reason}`);
-          } else if (Array.isArray(managerSet?.value?.errors) && managerSet.value.errors.length) {
-            managerSet.value.errors.forEach((err) => errors.push(`manager: ${err}`));
-          }
-          if (newznabSet?.status === 'rejected') {
-            errors.push(`newznab: ${newznabSet.reason?.message || newznabSet.reason}`);
-          } else if (Array.isArray(newznabSet?.value?.errors) && newznabSet.value.errors.length) {
-            newznabSet.value.errors.forEach((err) => errors.push(`newznab: ${err}`));
-          }
-          if (combinedResults.length === 0 && errors.length > 0) {
+      const runSearchPlans = async (plans) => {
+        console.log(`${INDEXER_LOG_PREFIX} Executing ${plans.length} text-based search plan(s)`);
+        const textSearchStartTs = Date.now();
+        const planExecutions = plans.map((plan) => {
+          console.log(`${INDEXER_LOG_PREFIX} Dispatching plan`, plan);
+          return Promise.allSettled([
+            executeManagerPlanWithBackoff(plan, effSkipManager),
+            executeNewznabPlan(plan),
+          ]).then((settled) => {
+            const managerSet = settled[0];
+            const newznabSet = settled[1];
+            const managerResults = managerSet?.status === 'fulfilled'
+              ? (Array.isArray(managerSet.value?.results) ? managerSet.value.results : (Array.isArray(managerSet.value) ? managerSet.value : []))
+              : [];
+            const newznabResults = newznabSet?.status === 'fulfilled'
+              ? (Array.isArray(newznabSet.value?.results) ? newznabSet.value.results : (Array.isArray(newznabSet.value) ? newznabSet.value : []))
+              : [];
+            // Only filter non-NZB URLs from direct Newznab results — managers (Hydra/Prowlarr)
+            // use their own URL formats that may not end in .nzb
+            const filteredNewznab = NEWZNAB_FILTER_NZB_ONLY
+              ? newznabResults.filter((item) => item && newznabService.isLikelyNzb(item.downloadUrl))
+              : newznabResults;
+            const combinedResults = [...managerResults, ...filteredNewznab];
+            const errors = [];
+            if (managerSet?.status === 'rejected') {
+              errors.push(`manager: ${managerSet.reason?.message || managerSet.reason}`);
+            } else if (Array.isArray(managerSet?.value?.errors) && managerSet.value.errors.length) {
+              managerSet.value.errors.forEach((err) => errors.push(`manager: ${err}`));
+            }
+            if (newznabSet?.status === 'rejected') {
+              errors.push(`newznab: ${newznabSet.reason?.message || newznabSet.reason}`);
+            } else if (Array.isArray(newznabSet?.value?.errors) && newznabSet.value.errors.length) {
+              newznabSet.value.errors.forEach((err) => errors.push(`newznab: ${err}`));
+            }
+            if (combinedResults.length === 0 && errors.length > 0) {
+              return {
+                plan,
+                status: 'rejected',
+                error: new Error(errors.join('; ')),
+                errors,
+                mgrCount: managerResults.length,
+                newznabCount: filteredNewznab.length,
+              };
+            }
             return {
               plan,
-              status: 'rejected',
-              error: new Error(errors.join('; ')),
+              status: 'fulfilled',
+              data: combinedResults,
               errors,
               mgrCount: managerResults.length,
               newznabCount: filteredNewznab.length,
+              newznabEndpoints: Array.isArray(newznabSet?.value?.endpoints) ? newznabSet.value.endpoints : [],
             };
-          }
-          return {
-            plan,
-            status: 'fulfilled',
-            data: combinedResults,
-            errors,
-            mgrCount: managerResults.length,
-            newznabCount: filteredNewznab.length,
-            newznabEndpoints: Array.isArray(newznabSet?.value?.endpoints) ? newznabSet.value.endpoints : [],
-          };
-        });
-      });
-
-      const planResultsSettled = await Promise.all(planExecutions);
-      console.log(`${INDEXER_LOG_PREFIX} Text-based searches completed in ${Date.now() - textSearchStartTs} ms`);
-
-      for (const result of planResultsSettled) {
-        const { plan } = result;
-        if (result.status === 'rejected') {
-          console.error(`${INDEXER_LOG_PREFIX} ❌ Search plan failed`, {
-            message: result.error?.message || result.errors?.join('; ') || result.error,
-            type: plan.type,
-            query: plan.query
           });
+        });
+
+        const planResultsSettled = await Promise.all(planExecutions);
+        console.log(`${INDEXER_LOG_PREFIX} Text-based searches completed in ${Date.now() - textSearchStartTs} ms`);
+
+        for (const result of planResultsSettled) {
+          const { plan } = result;
+          if (result.status === 'rejected') {
+            console.error(`${INDEXER_LOG_PREFIX} ❌ Search plan failed`, {
+              message: result.error?.message || result.errors?.join('; ') || result.error,
+              type: plan.type,
+              query: plan.query
+            });
+            planSummaries.push({
+              planType: plan.type,
+              query: plan.query,
+              total: 0,
+              filtered: 0,
+              uniqueAdded: 0,
+              error: result.error?.message || result.errors?.join('; ') || 'Unknown failure'
+            });
+            continue;
+          }
+
+          const planResults = Array.isArray(result.data) ? result.data : [];
+          console.log(`${INDEXER_LOG_PREFIX} ✅ ${plan.type} returned ${planResults.length} total results for query "${plan.query}"`, {
+            managerCount: result.mgrCount || 0,
+            newznabCount: result.newznabCount || 0,
+            errors: result.errors && result.errors.length ? result.errors : undefined,
+          });
+
+          const filteredResults = planResults.filter((item) => {
+            if (!item || typeof item !== 'object') {
+              return false;
+            }
+            if (!item.downloadUrl) {
+              return false;
+            }
+            return resultMatchesStrictPlan(plan, item);
+          });
+
+          filteredResults.forEach((item) => rawAggregatedResults.push({ result: item, planType: plan.type }));
+
+          let addedCount = 0;
+          if (usingStrictIdMatching) {
+            aggregatedResults.push(...filteredResults.map((item) => ({ result: item, planType: plan.type })));
+            addedCount = filteredResults.length;
+          } else {
+            const beforeSize = resultsByKey.size;
+            for (const item of filteredResults) {
+              const key = deriveResultKey(item);
+              if (!key) continue;
+              if (!resultsByKey.has(key)) {
+                resultsByKey.set(key, { result: item, planType: plan.type });
+              }
+            }
+            addedCount = resultsByKey.size - beforeSize;
+          }
+
           planSummaries.push({
             planType: plan.type,
             query: plan.query,
-            total: 0,
-            filtered: 0,
-            uniqueAdded: 0,
-            error: result.error?.message || result.errors?.join('; ') || 'Unknown failure'
+            total: planResults.length,
+            filtered: filteredResults.length,
+            uniqueAdded: addedCount,
+            managerCount: result.mgrCount || 0,
+            newznabCount: result.newznabCount || 0,
+            errors: result.errors && result.errors.length ? result.errors : undefined,
           });
-          continue;
+          console.log(`${INDEXER_LOG_PREFIX} ✅ Plan summary`, planSummaries[planSummaries.length - 1]);
+          if (result.newznabEndpoints && result.newznabEndpoints.length) {
+            console.log(`${NEWZNAB_LOG_PREFIX} Endpoint results`, result.newznabEndpoints);
+          }
         }
+      };
 
-        const planResults = Array.isArray(result.data) ? result.data : [];
-        console.log(`${INDEXER_LOG_PREFIX} ✅ ${plan.type} returned ${planResults.length} total results for query "${plan.query}"`, {
-          managerCount: result.mgrCount || 0,
-          newznabCount: result.newznabCount || 0,
-          errors: result.errors && result.errors.length ? result.errors : undefined,
-        });
+      // Now execute remaining text-based search plans (exclude already-processed ID plans)
+      await runSearchPlans(searchPlans.filter((plan) => !processedIdPlans.has(`${plan.type}|${plan.query}`)));
 
-        const filteredResults = planResults.filter((item) => {
-          if (!item || typeof item !== 'object') {
-            return false;
-          }
-          if (!item.downloadUrl) {
-            return false;
-          }
-          return resultMatchesStrictPlan(plan, item);
-        });
-
-        filteredResults.forEach((item) => rawAggregatedResults.push({ result: item, planType: plan.type }));
-
-        let addedCount = 0;
-        if (usingStrictIdMatching) {
-          aggregatedResults.push(...filteredResults.map((item) => ({ result: item, planType: plan.type })));
-          addedCount = filteredResults.length;
-        } else {
-          const beforeSize = resultsByKey.size;
-          for (const item of filteredResults) {
-            const key = deriveResultKey(item);
-            if (!key) continue;
-            if (!resultsByKey.has(key)) {
-              resultsByKey.set(key, { result: item, planType: plan.type });
-            }
-          }
-          addedCount = resultsByKey.size - beforeSize;
-        }
-
-        planSummaries.push({
-          planType: plan.type,
-          query: plan.query,
-          total: planResults.length,
-          filtered: filteredResults.length,
-          uniqueAdded: addedCount,
-          managerCount: result.mgrCount || 0,
-          newznabCount: result.newznabCount || 0,
-          errors: result.errors && result.errors.length ? result.errors : undefined,
-        });
-        console.log(`${INDEXER_LOG_PREFIX} ✅ Plan summary`, planSummaries[planSummaries.length - 1]);
-        if (result.newznabEndpoints && result.newznabEndpoints.length) {
-          console.log(`${NEWZNAB_LOG_PREFIX} Endpoint results`, result.newznabEndpoints);
+      // Not every show that is released by air date can be told from its details.
+      const countResults = () => (usingStrictIdMatching ? aggregatedResults.length : resultsByKey.size);
+      if (canSearchAirDate && !airDateSearch && countResults() === 0) {
+        const plansSoFar = searchPlans.length;
+        if (!cinemetaPromise && incomingImdbId) cinemetaMeta = await fetchCinemeta();
+        airDateSearch = addAirDatePlans();
+        if (airDateSearch) {
+          if (easynewsSearchParams) startEasynewsSearches({ queries: airDateSearch.queries, airDateSearch });
+          await runSearchPlans(searchPlans.slice(plansSoFar));
         }
       }
 
-      const aggregationCount = usingStrictIdMatching ? aggregatedResults.length : resultsByKey.size;
+      const aggregationCount = countResults();
       if (aggregationCount === 0) {
         console.warn(`${INDEXER_LOG_PREFIX} ⚠ All ${searchPlans.length} search plans returned no NZB results`);
       } else if (usingStrictIdMatching) {
@@ -3059,21 +3107,20 @@ async function streamHandler(req, res) {
       // Wait for Easynews results if search was started
       // Easynews gets 7s from its start if other searches are done, otherwise waits with them
       const easynewsWaitStartTs = Date.now();
-      if (easynewsPromise) {
+      if (easynewsSearches.length > 0) {
         console.log('[EASYNEWS] Waiting for parallel Easynews search to complete');
         const easynewsElapsedMs = Date.now() - (easynewsSearchStartTs || easynewsWaitStartTs);
         const remainingMs = Math.max(0, easynewsService.EASYNEWS_SEARCH_STANDALONE_TIMEOUT_MS - easynewsElapsedMs);
-        let easynewsResults = [];
-        try {
-          easynewsResults = await Promise.race([
-            easynewsPromise,
-            new Promise((resolve) => setTimeout(() => resolve([]), remainingMs)),
-          ]);
-        } catch (err) {
-          console.warn('[EASYNEWS] Search timed out or failed', err?.message || err);
-        }
+        await Promise.race([Promise.all(easynewsSearches), sleep(remainingMs)]);
         console.log(`[EASYNEWS] Easynews search completed in ${Date.now() - easynewsWaitStartTs} ms`);
-        if (Array.isArray(easynewsResults) && easynewsResults.length > 0) {
+        // A search that is still running does not take the results of the others with it.
+        const seenGuids = new Set();
+        const easynewsResults = easynewsResultLists.flat().filter((result) => {
+          if (!result?.guid || seenGuids.has(result.guid)) return false;
+          seenGuids.add(result.guid);
+          return true;
+        });
+        if (easynewsResults.length > 0) {
           console.log('[EASYNEWS] Adding results to final list', { count: easynewsResults.length });
           easynewsResults.forEach((item) => {
             const enriched = {

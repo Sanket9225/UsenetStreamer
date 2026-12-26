@@ -46,6 +46,7 @@
 - **Custom sorting chain** — `NZB_SORT_ORDER` drives result ordering with any combination of: `language`, `release_group`, `size`, `resolution`, `quality`, `encode`, `visual_tag`, `audio_tag`, `keyword`, `date`, `files`. Default chain: `quality,size,files`.
 - **Per-indexer capability gating** — ID-based plans run only on indexers that advertise required caps support (e.g., skip `imdbid` tvsearch where unsupported).
 - **Anime ID support** — accepts `kitsu:`, `mal:`, and `anilist:` IDs and resolves them to IMDb/TVDb via bundled mapping databases (Fribb, Kitsu-IMDB, Manami).
+- **Daily & late-night shows** — talk shows, news, soaps, quiz shows and wrestling are also searched by the day they aired, because that is how they are released (`Jimmy.Fallon.2026.12.16` instead of `S14E42`).
 
 ### 🚀 Performance & Caching
 - Parallel queries to Prowlarr or NZBHydra with automatic deduplication.
@@ -201,6 +202,7 @@ The dashboard and stream routes are protected by secret tokens. Rotate secrets/t
 - **Infinidysk:** `NZBDAV_URL`, `NZBDAV_API_KEY`, WebDAV credentials, category controls, and history/cache options.
 - **Easynews:** `EASYNEWS_ENABLED`, `EASYNEWS_USERNAME`, `EASYNEWS_PASSWORD`, optional size/text-mode flags.
 - **TMDb/TVDb/anime metadata assist:** `TMDB_ENABLED`, `TMDB_API_KEY`, `TMDB_SEARCH_MODE` (`english_only` / `english_and_regional`), `TMDB_SEARCH_LANGUAGES`, `TVDB_ENABLED`, `TVDB_API_KEY`, plus built-in anime ID mapping support.
+- **Daily shows:** `DAILY_SHOWS_ENABLED` (default `true`), `DAILY_SHOWS_IDS` for shows that are not recognized on their own (IMDb IDs, such as `tt0115147,tt3444938`).
 - **Stream protection + health checks:** `NZB_STREAM_PROTECTION`, `NZB_AUTO_ADVANCE_STRATEGY`, `NZB_SMART_PLAY_MODE`, and `NZB_TRIAGE_*` NNTP/triage controls.
 - **Archive-check knobs:** `NZB_TRIAGE_HEALTH_METHOD`, `NZB_TRIAGE_STAT_SAMPLE_COUNT`, and `NZB_TRIAGE_ARCHIVE_SAMPLE_COUNT`.
 

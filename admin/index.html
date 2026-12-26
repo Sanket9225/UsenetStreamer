@@ -1056,6 +1056,21 @@ health'></textarea>
           </div>
         </section>
 
+        <section class="group">
+          <h3>Daily &amp; Late-Night Shows</h3>
+          <p class="hint">Talk shows, news, soaps, quiz shows and wrestling are released under the day they aired (<code>Jimmy.Fallon.2026.12.16</code>) instead of a season and episode number. When you open an episode of such a show, its air date is looked up and searched as well.</p>
+          <label class="checkbox">
+            <input name="DAILY_SHOWS_ENABLED" type="checkbox" />
+            <span>Search Daily Shows by Air Date</span>
+          </label>
+          <div class="tmdb-row">
+            <label>More Daily Shows (optional)
+              <input name="DAILY_SHOWS_IDS" type="text" autocomplete="off" placeholder="tt0115147, tt3444938" />
+              <span class="field-hint">Daily shows are recognized on their own. If one is missed, add its IMDb ID here: the <code>tt...</code> number in the address of its page on imdb.com. Separate several with commas.</span>
+            </label>
+          </div>
+        </section>
+
         <section class="group" data-profile-section="Addon Name">
           <h3>Addon Metadata</h3>
           <div class="field-grid">
