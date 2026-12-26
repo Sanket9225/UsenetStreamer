@@ -62,14 +62,19 @@ function rateLimitCheck(req) {
 // ---------------------------------------------------------------------------
 // Token extraction
 // ---------------------------------------------------------------------------
-function extractTokenFromRequest(req) {
+// /<token>/stream/…
+function readStreamToken(req) {
   const pathMatch = (req.path || '').match(/^\/([^\/]+)\/(manifest\.json|stream|catalog|meta|nzb|easynews)(?:\b|\/)/i);
-  if (pathMatch && pathMatch[1]) {
-    return pathMatch[1].trim();
-  }
-  if (req.params && typeof req.params.token === 'string') {
-    return req.params.token.trim();
-  }
+  return pathMatch ? pathMatch[1].trim() : readHeaderToken(req);
+}
+
+// /<token>/admin/, or the header that the dashboard sends. Not the path of the
+// stream links: /profiles/nzb-only on the admin API would look like one.
+function readAdminToken(req) {
+  return typeof req.params?.token === 'string' ? req.params.token.trim() : readHeaderToken(req);
+}
+
+function readHeaderToken(req) {
   const authHeader = req.headers['x-addon-token'] || req.headers['authorization'];
   if (typeof authHeader === 'string') {
     const parts = authHeader.split(' ');
@@ -98,10 +103,25 @@ function safeEqual(a, b) {
 }
 
 // ---------------------------------------------------------------------------
-// Resolve effective stream token (ADDON_STREAM_TOKEN ?? ADDON_SHARED_SECRET)
+// Resolve effective stream token (generated at startup when none is set)
 // ---------------------------------------------------------------------------
 function getEffectiveStreamToken() {
   return (process.env.ADDON_STREAM_TOKEN || '').trim();
+}
+
+// The placeholders of the setup guides.
+// (docker --env-file keeps the comment behind a value, so only the start counts)
+const EXAMPLE_SECRET = /^(change-me|super-secret-token|enter-some-random-string-here-as-token|mysecrettoken123|your-secret-here)\b/i;
+
+// What is wrong with the chosen tokens, for the dashboard and the log. '' when fine.
+function getTokenWarning() {
+  const secret = (process.env.ADDON_SHARED_SECRET || '').trim();
+  if (!secret) return '';
+  const advice = 'Set ADDON_SHARED_SECRET to a long random text in your Docker settings and restart.';
+  if (EXAMPLE_SECRET.test(secret)) return `Your admin token is the example from the setup guide, so anyone can guess it. ${advice}`;
+  if (secret.length < 8) return `Your admin token is short enough to be guessed. ${advice}`;
+  if (secret === getEffectiveStreamToken()) return 'Your stream token is the same as your admin token, and every stream link contains it. Give the stream token another value.';
+  return '';
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +198,7 @@ function ensureAdminSecret(req, res, next) {
     }
   }
 
-  const provided = extractTokenFromRequest(req);
+  const provided = readAdminToken(req);
 
   // Explicitly reject if the caller supplied the stream token instead of the admin secret
   const streamToken = getEffectiveStreamToken();
@@ -201,14 +221,11 @@ function ensureAdminSecret(req, res, next) {
 // Middleware: protect stream / manifest routes (checks stream token)
 // ---------------------------------------------------------------------------
 function ensureStreamToken(req, res, next) {
-  const token = getEffectiveStreamToken();
-
-  // No stream token configured — allow through
-  if (!token) { next(); return; }
   if (req.method === 'OPTIONS') { next(); return; }
 
-  const provided = extractTokenFromRequest(req);
-  if (!provided || !safeEqual(provided, token)) {
+  const token = getEffectiveStreamToken();
+  const provided = readStreamToken(req);
+  if (!token || !provided || !safeEqual(provided, token)) {
     res.status(401).json({ error: 'Unauthorized: invalid or missing stream token' });
     return;
   }
@@ -223,9 +240,9 @@ function ensureSharedSecret(req, res, next) {
 }
 
 module.exports = {
-  extractTokenFromRequest,
   ensureSharedSecret,
   ensureAdminSecret,
   ensureStreamToken,
   getEffectiveStreamToken,
+  getTokenWarning,
 };

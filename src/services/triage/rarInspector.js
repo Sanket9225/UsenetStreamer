@@ -9,6 +9,11 @@ const RAR5_SIGNATURE = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x
 const SEVENZIP_SIGNATURE = Buffer.from([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
 const ZIP_SIGNATURE = Buffer.from([0x50, 0x4B, 0x03, 0x04]);
 
+// Turning a password into a key is slow on purpose. WinRAR uses 2^15 rounds for
+// RAR 5. In RAR 4 it is a key per header, of which the first article holds a few.
+const MAX_RAR5_KDF_POWER = 18;
+const MAX_RAR4_KEYS = 16;
+
 const startsWith = (buffer, signature) => buffer.subarray(0, signature.length).equals(signature);
 
 /**
@@ -138,7 +143,10 @@ function decryptRar4Headers(buffer, start, password) {
     if (body + 16 > buffer.length) return { headers, truncated: true };
     const salt = buffer.subarray(pos, body);
     const saltId = salt.toString('hex');
-    if (!keys.has(saltId)) keys.set(saltId, deriveRar3Key(password, salt));
+    if (!keys.has(saltId)) {
+      if (keys.size >= MAX_RAR4_KEYS) return { headers, truncated: true };
+      keys.set(saltId, deriveRar3Key(password, salt));
+    }
     const { key, iv } = keys.get(saltId);
 
     const type = decryptAes('aes-128-cbc', key, iv, buffer.subarray(body, body + 16));
@@ -290,11 +298,13 @@ function readRar5EncryptionFields(buffer, reader, end, { hasIv }) {
   const saltEnd = saltStart + 16;
   const checkStart = saltEnd + (hasIv ? 16 : 0);
   const hasCheck = (flags & 0x0001) !== 0 && checkStart + 8 <= end;
-  if (reader.failed || saltEnd > end || kdfCount > 24) return null;
+  if (reader.failed || saltEnd > end) return null;
+  const tooSlow = kdfCount > MAX_RAR5_KDF_POWER;
   return {
+    tooSlow,
     iterations: 2 ** kdfCount,
     salt: buffer.subarray(saltStart, saltEnd),
-    check: hasCheck ? buffer.subarray(checkStart, checkStart + 8) : null,
+    check: hasCheck && !tooSlow ? buffer.subarray(checkStart, checkStart + 8) : null,
   };
 }
 
@@ -353,7 +363,7 @@ function inspectRar5EncryptedHeaders(buffer, block, password, depth) {
     block.headerEnd,
     { hasIv: false },
   );
-  if (!encryption) return headersFail('rar5', 'bad-enc-header');
+  if (!encryption || encryption.tooSlow) return headersFail('rar5', 'bad-enc-header');
   if (!password) return headersFail('rar5', 'no-password');
   if (!rar5PasswordMatches(encryption, password)) return headersFail('rar5', 'wrong-password');
 

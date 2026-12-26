@@ -27,7 +27,7 @@ const ARCHIVE_EXTENSIONS = new Set(['.rar', '.r00', '.r01', '.r02', '.7z']);
 
 // A header lists names and sizes, so even a huge release needs far less than this.
 const MAX_SEVENZIP_ITEMS = 100000;
-const MAX_SEVENZIP_HEADER_BYTES = 64 * 1024 * 1024;
+const MAX_SEVENZIP_HEADER_BYTES = 16 * 1024 * 1024;
 
 const TRIAGE_ACTIVITY_TTL_MS = 5 * 60 * 1000; // 5 mins window for keep-alives
 let lastTriageActivityTs = 0;
@@ -662,7 +662,8 @@ function normalizeSegments(segmentNode) {
     .map((seg) => ({
       number: Number(seg.$?.number ?? 0),
       bytes: Number(seg.$?.bytes ?? 0),
-      id: seg._ ?? '',
+      // Message ids have no white space.
+      id: String(seg._ ?? '').replace(/[\x00-\x20\x7F]+/g, ''),
     }))
     // An upload that was repeated lists the same part twice: the first one counts.
     .filter(({ number }) => !numbers.has(number) && (number === 0 || numbers.add(number)))
@@ -1693,8 +1694,8 @@ function derive7zAESKey(password, salt, numCyclesPower) {
 
 function decrypt7zAES(encryptedData, password, aesProperties) {
   const params = parse7zAESProperties(aesProperties);
-  // 7-Zip itself supports up to 2^24 rounds; more would block the whole addon.
-  if (!params || params.numCyclesPower > 24) return null;
+  // 7-Zip always uses 2^19 rounds.
+  if (!params || params.numCyclesPower > 20) return null;
 
   const key = derive7zAESKey(password, params.salt, params.numCyclesPower);
 

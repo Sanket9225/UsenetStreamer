@@ -294,8 +294,11 @@ function buildLanguagePattern(token) {
  * @param {string} title
  * @returns {import('../../utils/helpers').AnnotatedMetadata}
  */
+// Longer than any real release name.
+const MAX_TITLE_LENGTH = 300;
+
 function parseReleaseMetadata(title) {
-  const rawTitle = typeof title === 'string' ? title : '';
+  const rawTitle = typeof title === 'string' ? title.slice(0, MAX_TITLE_LENGTH) : '';
 
   /** @type {ParsedResult} */
   const parsed = (() => {

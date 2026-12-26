@@ -61,6 +61,8 @@
   const easynewsHttpsWarning = document.getElementById('easynewsHttpsWarning');
 
   let currentManifestUrl = '';
+  const defaultShortPattern = 'addon, health, instant, resolution';
+  const defaultDescPattern = 'title,\nstream_quality,\nsource,\ncodec,\nvisual,\naudio,\ngroup,\nsize,\nbitrate,\nlanguages,\nindexer,\nfiles,\ndate,\nhealth';
   let copyStatusTimer = null;
 
   let runtimeEnvPath = null;
@@ -152,6 +154,34 @@
     localStorage.setItem(storageKey, token);
   }
 
+  function showSignedIn(signedIn) {
+    document.getElementById('authSection').classList.toggle('hidden', signedIn);
+    document.getElementById('signedInBar').classList.toggle('hidden', !signedIn);
+    configSection.classList.toggle('hidden', !signedIn);
+  }
+
+  document.getElementById('signOut').addEventListener('click', () => {
+    if (hasUnsavedChanges() && !window.confirm('You have changes that are not saved. Sign out anyway?')) return;
+    savedDefault = null;
+    setToken('');
+    // Leave an address that has the token in it, or the next visit signs in again.
+    if (extractTokenFromPath()) window.location.href = '/admin/';
+    else showSignedIn(false);
+  });
+
+  tokenInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') loadButton.click();
+  });
+
+  // Shown until it is dismissed once.
+  const migrationNotice = document.getElementById('migrationNotice');
+  const MIGRATION_NOTICE_KEY = 'usenetstreamer-admin-token-notice-dismissed';
+  migrationNotice.classList.toggle('hidden', localStorage.getItem(MIGRATION_NOTICE_KEY) !== null);
+  document.getElementById('dismissMigrationNotice').addEventListener('click', () => {
+    localStorage.setItem(MIGRATION_NOTICE_KEY, '1');
+    migrationNotice.classList.add('hidden');
+  });
+
   function getToken() {
     return tokenInput.value.trim();
   }
@@ -227,6 +257,18 @@
     }
   }
 
+  // Unset, or set by hand to something that is not in the list: show that instead of
+  // an empty dropdown. Saving then keeps the value (or keeps it unset) as it was.
+  function setSelectValue(select, value) {
+    select.querySelector('option[data-extra]')?.remove();
+    select.value = value || select.dataset.default || '';
+    if (select.selectedIndex !== -1) return;
+    const option = new Option(value || select.dataset.defaultLabel || 'Default', value);
+    option.dataset.extra = '';
+    select.prepend(option);
+    select.value = value;
+  }
+
   function populateForm(values) {
     const elements = configForm.querySelectorAll('input[name], select[name], textarea[name]');
     elements.forEach((element) => {
@@ -243,6 +285,8 @@
         Array.from(element.options).forEach(option => {
           option.selected = selectedValues.includes(option.value);
         });
+      } else if (element.tagName === 'SELECT') {
+        setSelectValue(element, String(rawValue ?? ''));
       } else if (element.type === 'number' && rawValue === '') {
         element.value = '';
       } else {
@@ -710,7 +754,7 @@
     row.dataset.index = key;
     const labelEl = row.querySelector('[data-row-label]');
     if (labelEl) {
-      labelEl.textContent = `Indexer ${ordinal}`;
+      labelEl.textContent = row.querySelector('[data-field="NAME"]').value.trim() || `Indexer ${ordinal}`;
     }
     row.querySelectorAll('[data-field]').forEach((input) => {
       const suffix = input.dataset.field;
@@ -769,20 +813,12 @@
     return payload;
   }
 
-  function moveNewznabRow(row, direction) {
-    const rows = getNewznabRows();
-    const index = rows.indexOf(row);
-    if (index === -1) return;
-    const targetIndex = index + direction;
-    if (targetIndex < 0 || targetIndex >= rows.length) return;
-    if (direction < 0) {
-      newznabList.insertBefore(row, rows[targetIndex]);
-    } else {
-      const reference = rows[targetIndex].nextSibling;
-      newznabList.insertBefore(row, reference);
-    }
-    refreshNewznabFieldNames();
-    syncNewznabControls();
+  // A saved indexer shows only its name and switches until it is opened.
+  function setRowOpen(row, open) {
+    row.classList.toggle('row-closed', !open);
+    const button = row.querySelector('[data-row-action="edit"]');
+    button.textContent = open ? 'Close' : 'Edit';
+    button.setAttribute('aria-expanded', String(open));
   }
 
   function removeNewznabRow(row) {
@@ -798,6 +834,8 @@
       if (!input) return;
       if (input.type === 'checkbox') {
         input.checked = parseBool(value);
+      } else if (input.tagName === 'SELECT') {
+        setSelectValue(input, String(value ?? ''));
       } else if (value !== undefined && value !== null) {
         input.value = value;
         applyMaskedDisplay(input, value);
@@ -820,9 +858,9 @@
             <input type="checkbox" data-field="PAID" />
             <span>I have a paid subscription with this indexer (use for health checks)</span>
           </label>
-          <label class="inline-select">
+          <label class="inline-select" data-role="grab-limit">
             <span>Grab limit</span>
-            <select data-field="PAID_LIMIT" class="small-select">
+            <select data-field="PAID_LIMIT" data-default="6" class="small-select">
               <option value="1">1</option>
               <option value="2">2</option>
               <option value="3">3</option>
@@ -832,7 +870,10 @@
             </select>
           </label>
         </div>
-        <button type="button" class="row-remove" data-row-action="remove" title="Remove indexer" aria-label="Remove indexer">&#128465;</button>
+        <div class="row-buttons">
+          <button type="button" class="dismiss-btn" data-row-action="edit"></button>
+          <button type="button" class="row-remove" data-row-action="remove" title="Remove indexer" aria-label="Remove indexer">&#128465;</button>
+        </div>
       </div>
       <div class="field-grid">
         <label>Display Name
@@ -885,13 +926,16 @@
     const paidToggle = row.querySelector('[data-field="PAID"]');
     const apiKeyInput = row.querySelector('[data-field="API_KEY"]');
     const endpointInput = row.querySelector('[data-field="ENDPOINT"]');
-    const paidLimitSelect = row.querySelector('[data-field="PAID_LIMIT"]');
 
+    row.querySelector('[data-row-action="edit"]').addEventListener('click', () => setRowOpen(row, row.classList.contains('row-closed')));
+    row.querySelector('[data-field="NAME"]').addEventListener('input', refreshNewznabFieldNames);
+    setRowOpen(row, true);
     if (removeButton) removeButton.addEventListener('click', () => { removeNewznabRow(row); });
     if (enabledToggle) enabledToggle.addEventListener('change', () => syncNewznabControls());
     if (paidToggle) {
       paidToggle.addEventListener('change', () => {
         updateHealthPaidWarning();
+        syncNewznabControls();
       });
     }
     if (testButton) testButton.addEventListener('click', () => runNewznabRowTest(row));
@@ -927,7 +971,7 @@
     if (!newznabList) return null;
     const existing = getNewznabRows();
     if (existing.length >= MAX_NEWZNAB_INDEXERS) {
-      saveStatus.textContent = 'You can configure up to 20 direct Newznab indexers.';
+      setSaveStatus('You can configure up to 20 direct Newznab indexers.', 'error');
       return null;
     }
     const row = buildNewznabRowElement();
@@ -937,8 +981,8 @@
     } else {
       newznabList.appendChild(row);
     }
-    refreshNewznabFieldNames();
     applyNewznabRowValues(row, initialValues);
+    refreshNewznabFieldNames();
     row.dataset.keyDomain = endpointDomain(initialValues.ENDPOINT);
     // Auto-open Advanced settings if any UA or proxy override is set
     const advancedDetails = row.querySelector('details.advanced-settings');
@@ -977,7 +1021,7 @@
       if (hasNewznabDataForIndex(values, i)) {
         const rowValues = getNewznabValuesForIndex(values, i);
         const preset = findPresetByEndpoint(rowValues?.ENDPOINT || '');
-        addNewznabRow(rowValues, { autoFocus: false, preset });
+        setRowOpen(addNewznabRow(rowValues, { autoFocus: false, preset }), false);
         created = true;
       }
     }
@@ -1224,42 +1268,35 @@
       setAvailableNewznabPresets(data?.newznabPresets || []);
       defaultUserAgents = data?.defaultUserAgents || {};
       updateVersionBadge(data?.addonVersion);
+      const tokenWarning = document.getElementById('tokenWarning');
+      tokenWarning.textContent = data?.tokenWarning ? `⚠️ ${data.tokenWarning}` : '';
+      tokenWarning.classList.toggle('hidden', !data?.tokenWarning);
       allowNewznabTestSearch = Boolean(data?.debugNewznabSearch);
+      // Backward compat: settings of older versions, shown in the dropdowns that replaced them.
+      // Triage disabled (or unset) → auto-advance (no health checks, runtime failover).
+      if (!values.NZB_STREAM_PROTECTION) {
+        const legacyMode = (values.NZB_TRIAGE_MODE || '').trim().toLowerCase();
+        if (!parseBool(values.NZB_TRIAGE_ENABLED)) values.NZB_STREAM_PROTECTION = 'auto-advance';
+        else values.NZB_STREAM_PROTECTION = legacyMode === 'background' ? 'smart-play' : 'health-check';
+      }
+      // Dedupe on (or unset) → 'standard', the same behavior as before this dropdown existed.
+      if (!values.NZB_DEDUP_MODE) {
+        const legacyDedupe = (values.NZB_DEDUP_ENABLED ?? 'true').toString().trim().toLowerCase();
+        values.NZB_DEDUP_MODE = ['false', '0', 'off', 'no'].includes(legacyDedupe) ? 'off' : 'standard';
+      }
       setupNewznabRowsFromValues(values);
       populateForm(values);
-      // Backward compat: derive NZB_STREAM_PROTECTION from legacy vars if not set.
-      // Triage disabled (or unset) → auto-advance (no health checks, runtime failover).
-      if (streamProtectionSelect && !values.NZB_STREAM_PROTECTION) {
-        const legacyEnabled = parseBool(values.NZB_TRIAGE_ENABLED);
-        const legacyMode = (values.NZB_TRIAGE_MODE || '').trim().toLowerCase();
-        if (!legacyEnabled) {
-          streamProtectionSelect.value = 'auto-advance';
-        } else if (legacyMode === 'background') {
-          streamProtectionSelect.value = 'smart-play';
-        } else {
-          streamProtectionSelect.value = 'health-check';
-        }
-      }
-      // Backward compat: derive NZB_DEDUP_MODE from legacy NZB_DEDUP_ENABLED
-      // if the new key isn't set. Users who had dedupe enabled (or unset) get
-      // 'standard' — the same behavior they had before this dropdown existed.
-      const dedupeModeSelect = configForm.querySelector('select[name="NZB_DEDUP_MODE"]');
-      if (dedupeModeSelect && !values.NZB_DEDUP_MODE) {
-        const legacyDedupeRaw = (values.NZB_DEDUP_ENABLED ?? 'true').toString().trim().toLowerCase();
-        const legacyDedupeOff = ['false', '0', 'off', 'no'].includes(legacyDedupeRaw);
-        dedupeModeSelect.value = legacyDedupeOff ? 'off' : 'standard';
-      }
       refreshFormBuilders();
-      configSection.classList.remove('hidden');
+      savedDefault = JSON.stringify(collectFormValues());
+      showSignedIn(true);
       loadProfiles();
       updateManifestLink(data.manifestUrl || '');
       runtimeEnvPath = data.runtimeEnvPath || null;
-      const baseMessage = 'Use the install buttons once HTTPS and your shared token are set.';
-      manifestDescription.textContent = baseMessage;
+      refreshOverview();
     } catch (error) {
       authError.textContent = error.message;
       authError.classList.remove('hidden');
-      configSection.classList.add('hidden');
+      showSignedIn(false);
     } finally {
       markLoading(false);
     }
@@ -1270,35 +1307,25 @@
     const hasUrl = Boolean(currentManifestUrl);
     setCopyButtonState(hasUrl);
     setInstallButtonsState(hasUrl);
+    manifestDescription.textContent = hasUrl
+      ? 'Install the addon with these buttons, or copy its address. The address contains your stream token, so do not share it.'
+      : 'Fill in the Public Base URL under Addon Metadata and save to get the address of your addon.';
     if (copyManifestStatus) {
       copyManifestStatus.textContent = '';
     }
   }
 
-  // ... (existing functions)
-
-
-  // Initialization
-  function init() {
-    const storedToken = getStoredToken();
-    if (storedToken) {
-      tokenInput.value = storedToken;
-    }
-
-    if (loadButton) {
-      loadButton.addEventListener('click', () => {
-        setStoredToken(tokenInput.value);
-        loadConfiguration().then(() => {
-          setupPatternPreview(); // Init preview after load
-        });
-      });
-    }
-
-    // ... other listeners ...
-    if (saveButton) saveButton.addEventListener('click', handleSave);
-
-    setupSectionCollapsers();
+  function setSectionCollapsed(section, isCollapsed) {
+    section.classList.toggle('section-collapsed', isCollapsed);
+    const chevron = section.querySelector('.section-collapse-toggle');
+    if (!chevron) return;
+    chevron.textContent = isCollapsed ? '▸' : '▾';
+    chevron.setAttribute('aria-label', isCollapsed ? 'Expand section' : 'Collapse section');
+    chevron.setAttribute('aria-expanded', String(!isCollapsed));
   }
+
+  // Set below. A profile opens the sections that it overrides, the Default tab goes back to its own.
+  let restoreCollapsedSections = () => {};
 
   // Add a chevron to each top-level <section.group> header that toggles
   // collapse state. State persists in localStorage so users don't have to
@@ -1333,28 +1360,28 @@
       saveState();
     }
 
+    const keys = new Map();
     sections.forEach((section) => {
       const heading = section.querySelector(':scope > h3');
       if (!heading) return;
       const key = section.id || heading.textContent.trim();
       if (!key) return;
 
+      const title = document.createElement('span');
+      title.className = 'section-title';
+      title.append(...heading.childNodes);
+      const status = document.createElement('span');
+      status.className = 'section-status';
+      heading.append(title, status);
+
       // Add the toggle chevron to the heading
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'section-collapse-toggle';
-      btn.setAttribute('aria-label', 'Collapse section');
-      btn.textContent = '▾';
       heading.appendChild(btn);
       heading.classList.add('section-heading-collapsible');
 
-      const apply = () => {
-        const isCollapsed = collapsed.has(key);
-        section.classList.toggle('section-collapsed', isCollapsed);
-        btn.textContent = isCollapsed ? '▸' : '▾';
-        btn.setAttribute('aria-label', isCollapsed ? 'Expand section' : 'Collapse section');
-      };
-      apply();
+      keys.set(section, key);
 
       const toggle = (event) => {
         // Only toggle on heading/chevron clicks, not on inner-content clicks
@@ -1362,10 +1389,12 @@
           if (event.target !== btn && !btn.contains(event.target)) return;
         }
         event.preventDefault();
-        if (collapsed.has(key)) collapsed.delete(key);
-        else collapsed.add(key);
+        const isCollapsed = !section.classList.contains('section-collapsed');
+        setSectionCollapsed(section, isCollapsed);
+        if (currentProfileSlug !== null) return;
+        if (isCollapsed) collapsed.add(key);
+        else collapsed.delete(key);
         saveState();
-        apply();
       };
       btn.addEventListener('click', toggle);
       heading.addEventListener('click', (event) => {
@@ -1374,22 +1403,111 @@
         toggle(event);
       });
     });
+    restoreCollapsedSections = () => keys.forEach((key, section) => setSectionCollapsed(section, collapsed.has(key)));
+    restoreCollapsedSections();
   }
 
-  // Hook into init
-  // To avoid rewriting init completely, I will just call init() at the end wrapped in existing logic?
-  // Wait, the file ends with `init(); })();`.
-  // I need to find the `init` function definition and append `setupPatternPreview` call inside `loadConfiguration` success path, OR just append `setupPatternPreview` elsewhere.
-  // Actually, I can just append `setupPatternPreview` logic and hook it up.
+  // What each section is set to, shown in its heading: [text, needs attention].
+  const fieldValue = (name) => String(configForm.querySelector(`[name="${name}"]`)?.value ?? '').trim();
+  const isOn = (name) => Boolean(configForm.querySelector(`[name="${name}"]`)?.checked);
+  const hostOf = (url) => url.replace(/^[a-z]+:\/\//i, '').split('/')[0].split('@').pop();
+  const onWithKey = (toggle, key) => {
+    if (!isOn(toggle)) return ['Off'];
+    return fieldValue(key) ? ['On'] : ['Key missing', true];
+  };
+  const SECTION_STATUS = {
+    mode: () => [fieldValue('STREAMING_MODE') === 'native' ? 'Stremio Native' : 'Infinidysk'],
+    manager: () => {
+      if (!hasManagerConfigured()) return ['Not used'];
+      const name = managerSelect.selectedOptions[0].textContent;
+      return fieldValue('INDEXER_MANAGER_URL') && fieldValue('INDEXER_MANAGER_API_KEY') ? [name] : [`${name}: URL or key missing`, true];
+    },
+    newznab: () => {
+      const rows = getNewznabRows();
+      if (rows.length === 0) return ['None added', !hasActiveIndexerSource()];
+      const enabled = rows.filter((row) => row.querySelector('[data-field="INDEXER_ENABLED"]').checked);
+      const incomplete = enabled.some((row) => ['ENDPOINT', 'API_KEY'].some((field) => !row.querySelector(`[data-field="${field}"]`).value.trim()));
+      if (incomplete) return ['URL or key missing', true];
+      return [enabled.length === rows.length ? `${rows.length} on` : `${enabled.length} of ${rows.length} on`];
+    },
+    easynews: () => {
+      if (!isOn('EASYNEWS_ENABLED')) return ['Off'];
+      return hasEasynewsConfigured() ? ['On'] : ['Login missing', true];
+    },
+    sources: () => [getSelectedSources().length ? `${getSelectedSources().length} chosen` : 'All'],
+    sorting: () => [(activeSortOrder.length ? activeSortOrder : getDefaultSortOrder()).slice(0, 3).map(({ key }) => SORT_LABELS[key] || key).join(', ')],
+    naming: () => {
+      const isDefault = [defaultShortPattern, ''].includes(fieldValue('NZB_DISPLAY_NAME_PATTERN')) && [defaultDescPattern, ''].includes(fieldValue('NZB_NAMING_PATTERN'));
+      return [isDefault ? 'Default' : 'Custom'];
+    },
+    infinidysk: () => {
+      const url = fieldValue('NZBDAV_URL') || fieldValue('NZBDAV_WEBDAV_URL');
+      if (!url) return ['Not set up', true];
+      return fieldValue('NZBDAV_API_KEY') ? [hostOf(url)] : ['API key missing', true];
+    },
+    catalog: () => {
+      const limit = fieldValue('NZBDAV_HISTORY_CATALOG_LIMIT') || '100';
+      return [Number(limit) > 0 ? `Latest ${limit}` : 'Off'];
+    },
+    protection: () => [streamProtectionSelect.selectedOptions[0]?.textContent.replace(/\s*\(.*/, '') || ''],
+    provider: () => {
+      const host = fieldValue('NZB_TRIAGE_NNTP_HOST');
+      const needed = parseBool(healthToggle.value) || fieldValue('STREAMING_MODE') === 'native';
+      return host ? [hostOf(host)] : [needed ? 'Not set up' : 'Not used', needed];
+    },
+    tmdb: () => onWithKey('TMDB_ENABLED', 'TMDB_API_KEY'),
+    tvdb: () => onWithKey('TVDB_ENABLED', 'TVDB_API_KEY'),
+    daily: () => [isOn('DAILY_SHOWS_ENABLED') ? 'On' : 'Off'],
+    addon: () => {
+      const url = fieldValue('ADDON_BASE_URL');
+      return url ? [hostOf(url)] : ['Public Base URL missing', true];
+    },
+  };
 
-  // Let's modify `loadConfiguration` to call `setupPatternPreview`?
-  // Or just call it.
-  // The easiest way is to rewrite `init` at the end of the file.
-  // Or better, since `loadConfiguration` populates the form, I should call it there.
+  // What is on the server, as JSON of the form: null until the settings are loaded.
+  let savedDefault = null;
+  let savedProfile = null;
 
-  // Actually, I will replace the end of the file.
+  function profileFormState() {
+    return JSON.stringify([profileNameInput.value.trim(), gatherProfileOverrides()]);
+  }
 
-  // Let's find where `init` is defined. It is likely near the end.
+  function profileHasUnsavedChanges() {
+    return currentProfileSlug !== null && profileFormState() !== savedProfile;
+  }
+
+  function hasUnsavedChanges() {
+    if (savedDefault === null) return false;
+    const defaultValues = currentProfileSlug === null ? collectFormValues() : globalFormValues;
+    return JSON.stringify(defaultValues) !== savedDefault || profileHasUnsavedChanges();
+  }
+
+  function setSaveStatus(message, type = '') {
+    saveStatus.textContent = message;
+    saveStatus.className = `status-message ${type}`;
+  }
+
+  // After every edit: the headings, the chosen protection mode and the "not saved" note.
+  function refreshOverview() {
+    configForm.querySelectorAll('[data-status]').forEach((section) => {
+      const [text, attention] = SECTION_STATUS[section.dataset.status]();
+      const status = section.querySelector('.section-status');
+      status.textContent = attention ? `⚠️ ${text}` : text;
+      status.classList.toggle('attention', Boolean(attention));
+    });
+    const mode = configForm.querySelector(`tr[data-mode="${streamProtectionSelect.value}"]`);
+    document.getElementById('protectionModeText').textContent = mode
+      ? [1, 3].map((cell) => mode.cells[cell].textContent.trim()).join(' ')
+      : '';
+    const otherTab = currentProfileSlug !== null && !profileHasUnsavedChanges();
+    if (hasUnsavedChanges()) setSaveStatus(otherTab ? 'Changes in the Default tab are not saved yet.' : 'Changes not saved yet.', 'pending');
+    else if (saveStatus.classList.contains('pending')) setSaveStatus('');
+  }
+
+  ['input', 'change', 'click'].forEach((type) => configForm.addEventListener(type, refreshOverview));
+  window.addEventListener('beforeunload', (event) => {
+    if (hasUnsavedChanges()) event.preventDefault();
+  });
 
   function setCopyButtonState(enabled) {
     if (!copyManifestButton) return;
@@ -1435,13 +1553,14 @@
         textarea.style.left = '-9999px';
         document.body.appendChild(textarea);
         textarea.select();
-        document.execCommand('copy');
+        const copied = document.execCommand('copy');
         document.body.removeChild(textarea);
+        if (!copied) throw new Error('the browser does not allow it');
       }
       showCopyFeedback('Copied!');
     } catch (error) {
       console.error('Failed to copy manifest URL', error);
-      showCopyFeedback('Copy failed');
+      window.prompt('Your browser does not let this page copy. The address of your addon:', url);
     }
   }
 
@@ -1522,21 +1641,17 @@
   }
 
   function getConnectionLimit() {
-    const candidateCount = Number(triageCandidateSelect?.value) || 0;
-    return candidateCount > 0 ? candidateCount * 2 : null;
+    const option = triageCandidateSelect.selectedOptions[0];
+    // Unset or set by hand: only the 12 that the server allows at most.
+    return !option || 'extra' in option.dataset ? 12 : Number(option.value) * 2;
   }
 
   function enforceConnectionLimit() {
     if (!triageConnectionsInput) return;
     const maxAllowed = getConnectionLimit();
-    if (maxAllowed && Number.isFinite(maxAllowed)) {
-      triageConnectionsInput.max = String(maxAllowed);
-      const current = Number(triageConnectionsInput.value);
-      if (Number.isFinite(current) && current > maxAllowed) {
-        triageConnectionsInput.value = String(maxAllowed);
-      }
-    } else {
-      triageConnectionsInput.removeAttribute('max');
+    triageConnectionsInput.max = String(maxAllowed);
+    if (Number(triageConnectionsInput.value) > maxAllowed) {
+      triageConnectionsInput.value = String(maxAllowed);
     }
   }
 
@@ -1845,6 +1960,10 @@
     const rows = getNewznabRows();
     const hasRows = rows.length > 0;
     const hasEnabledRows = hasEnabledNewznabRows();
+    // The grab limit only counts for a paid indexer.
+    rows.forEach((row) => {
+      row.querySelector('[data-role="grab-limit"]').classList.toggle('hidden', !row.querySelector('[data-field="PAID"]').checked);
+    });
     if (newznabList) {
       const hint = newznabList.querySelector('[data-empty-hint]');
       if (hint) hint.classList.toggle('hidden', hasRows);
@@ -1862,7 +1981,7 @@
 
   async function saveConfiguration(event) {
     event.preventDefault();
-    saveStatus.textContent = '';
+    setSaveStatus('');
     if (currentProfileSlug !== null) { return saveProfileConfiguration(); }
 
     try {
@@ -1873,16 +1992,15 @@
         body: JSON.stringify({ values }),
       });
       lastGlobalValues = { ...lastGlobalValues, ...values };
+      savedDefault = JSON.stringify(values);
+      const previousUrl = currentManifestUrl;
       const manifestUrl = result?.manifestUrl || currentManifestUrl || '';
       if (manifestUrl) updateManifestLink(manifestUrl);
-      const portChanged = Boolean(result?.portChanged);
-      const manifestNote = manifestUrl ? `Manifest URL: ${manifestUrl}. ` : '';
-      const reloadNote = portChanged
-        ? 'Settings applied and the addon restarted on the new port. All cached results cleared.'
-        : 'Settings applied instantly — no restart needed. All cached results cleared.';
-      saveStatus.textContent = `${manifestNote}${reloadNote}`.trim();
+      const applied = result?.portChanged ? 'Saved. The addon restarted on the new port.' : 'Saved. Applies right away, no restart needed.';
+      const moved = previousUrl && manifestUrl !== previousUrl ? ' The address of your addon changed: install it again in Stremio with the buttons below.' : '';
+      setSaveStatus(applied + moved, 'success');
     } catch (error) {
-      saveStatus.textContent = `Error: ${error.message}`;
+      setSaveStatus(`Error: ${error.message}`, 'error');
     } finally {
       markSaving(false);
     }
@@ -1986,13 +2104,18 @@
     add.type = 'button';
     add.className = 'profile-tab profile-tab-add';
     add.textContent = '+ New profile';
-    add.addEventListener('click', () => enterProfileMode(null, true));
+    add.addEventListener('click', () => { if (confirmLeavingProfile()) enterProfileMode(null, true); });
     profileTabs.appendChild(add);
   }
   function syncSwitcherToCurrent() { renderProfileTabs(); }
 
+  function confirmLeavingProfile() {
+    return !profileHasUnsavedChanges() || window.confirm('This profile has changes that are not saved. Leave it without saving?');
+  }
+
   function selectTab(slug) {
     if (slug === '__new__') return; // already creating
+    if (!confirmLeavingProfile()) return;
     if (slug === '__default__') { enterDefaultMode(); return; }
     const profile = knownProfiles.find((p) => p.slug === slug);
     if (profile) enterProfileMode(profile, false);
@@ -2004,9 +2127,7 @@
     // Override ON => expand the (collapsible) section so its fields are visible;
     // inherit => collapse it (clean + dimmed). This is the key fix: checking
     // "Override" now reveals the fields instead of leaving a collapsed empty section.
-    section.classList.toggle('section-collapsed', !on);
-    const chevron = section.querySelector('.section-collapse-toggle');
-    if (chevron) { chevron.textContent = on ? '▾' : '▸'; chevron.disabled = false; }
+    setSectionCollapsed(section, !on);
     section.querySelectorAll('input[name], select[name], textarea[name], button').forEach((el) => {
       if (el.hasAttribute('data-profile-override-toggle')) return;
       if (el.classList.contains('section-collapse-toggle')) return; // keep the expand/collapse chevron usable
@@ -2054,11 +2175,13 @@
       s.querySelectorAll('input[name], select[name], textarea[name], button').forEach((el) => { el.disabled = false; });
     });
     showOverrideToggles(false);
+    restoreCollapsedSections();
     populateForm({ ...lastGlobalValues, ...globalFormValues });
     globalFormValues = null;
     refreshFormBuilders();
     syncProfileAddonNamePlaceholder();
     if (saveButton) saveButton.textContent = 'Save Changes';
+    refreshOverview();
   }
 
   function enterProfileMode(profile, isNew) {
@@ -2094,6 +2217,7 @@
         if (suf && overrides[suf] !== undefined) {
           hasOverride = true;
           if (el.type === 'checkbox') el.checked = parseBool(overrides[suf]);
+          else if (el.tagName === 'SELECT') setSelectValue(el, overrides[suf]);
           else el.value = overrides[suf];
         }
       });
@@ -2117,6 +2241,8 @@
     syncProfileAddonNamePlaceholder();
     updateProfileInstallHint();
     if (saveButton) { saveButton.disabled = false; saveButton.textContent = isNew ? 'Create profile' : 'Save profile'; }
+    savedProfile = profileFormState();
+    refreshOverview();
   }
 
   function updateProfileInstallHint() {
@@ -2168,27 +2294,21 @@
 
   async function saveProfileConfiguration() {
     const name = (profileNameInput.value || '').trim();
-    if (!name) { saveStatus.textContent = 'Error: enter a profile name.'; return; }
+    if (!name) { setSaveStatus('Error: enter a profile name.', 'error'); return; }
     try {
       markSaving(true);
       const body = { name, overrides: gatherProfileOverrides() };
       if (currentProfileSlug && currentProfileSlug !== '__new__') body.slug = currentProfileSlug;
       const result = await apiRequest('/admin/api/profiles', { method: 'POST', body: JSON.stringify(body) });
       const saved = result && result.profile;
-      // Show this profile's own manifest URL at the bottom too (like the default
-      // profile does), so it's where users expect it — not only the top hint.
       const savedSlug = saved && saved.slug;
-      const profileManifestUrl = (savedSlug && currentManifestUrl)
-        ? currentManifestUrl.replace(/\/manifest\.json([^/]*)$/, `/${savedSlug}/manifest.json$1`)
-        : '';
-      const urlNote = profileManifestUrl ? `Manifest URL: ${profileManifestUrl}. ` : '';
-      saveStatus.textContent = `${urlNote}Profile "${name}" saved — settings apply instantly, no restart needed.`;
       if (savedSlug) currentProfileSlug = savedSlug;
       await loadProfiles();
       const justSaved = saved && saved.slug ? knownProfiles.find((p) => p.slug === saved.slug) : null;
       if (justSaved) enterProfileMode(justSaved, false); else renderProfileTabs();
+      setSaveStatus(`Profile "${name}" saved. Applies right away, no restart needed.`, 'success');
     } catch (error) {
-      saveStatus.textContent = `Error: ${error.message}`;
+      setSaveStatus(`Error: ${error.message}`, 'error');
     } finally {
       markSaving(false);
     }
@@ -2202,18 +2322,18 @@
     if (!window.confirm('Delete this profile? Its Stremio addon will stop working.')) return;
     try {
       await apiRequest(`/admin/api/profiles/${encodeURIComponent(currentProfileSlug)}`, { method: 'DELETE' });
-      saveStatus.textContent = 'Profile deleted.';
       currentProfileSlug = null;
       await loadProfiles();
       enterDefaultMode();
+      setSaveStatus('Profile deleted.', 'success');
     } catch (error) {
-      saveStatus.textContent = `Error: ${error.message}`;
+      setSaveStatus(`Error: ${error.message}`, 'error');
     }
   }
 
   if (profileTabs) {
     deleteProfileBtn.addEventListener('click', deleteCurrentProfile);
-    profileNameInput.addEventListener('input', () => { updateProfileInstallHint(); syncProfileAddonNamePlaceholder(); });
+    profileNameInput.addEventListener('input', () => { updateProfileInstallHint(); syncProfileAddonNamePlaceholder(); refreshOverview(); });
   }
 
   const testButtons = configForm.querySelectorAll('button[data-test]');
@@ -2605,6 +2725,7 @@
           const warnMsg = warnCount ? ` — ${warnCount} item(s) not supported and skipped (see below)` : '';
           setSortImportStatus(`Imported and applied to fields above${remainderMsg}. Click Save Changes to persist.${warnMsg}`, warnCount > 0);
           syncSortImportControls();
+          refreshOverview();
         })
         .catch((err) => {
           setSortImportStatus(err?.message || 'Import request failed', true);
@@ -2772,8 +2893,6 @@
       }
     };
 
-    const defaultShortPattern = 'addon, health, instant, resolution';
-    const defaultDescPattern = 'title,\nstream_quality,\nsource,\ncodec,\nvisual,\naudio,\ngroup,\nsize,\nbitrate,\nlanguages,\nindexer,\nfiles,\ndate,\nhealth';
     const legacyDescPattern = 'filename,\nsource,\ncodec,\nvisual,\naudio,\ngroup,\nsize,\nlanguages,\nindexer';
     const previousDefaultDescPattern = 'title,\nsource,\ncodec,\nvisual,\naudio,\ngroup,\nsize,\nlanguages,\nindexer';
     // The prior default (no bitrate/files/date) — bump users still on it.

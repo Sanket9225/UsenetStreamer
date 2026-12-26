@@ -66,11 +66,11 @@ docker run -d `
   -e CONFIG_DIR=/data/config `
   -e STREAMING_MODE=native `
   -e ADDON_BASE_URL=http://localhost:7000 `
-  -e ADDON_SHARED_SECRET=MySecretToken123 `
+  -e ADDON_SHARED_SECRET=change-me `
   ghcr.io/sanket9225/usenetstreamer:latest
 ```
 
-> **📝 Note:** Change `MySecretToken123` to your own secret password. This protects your admin panel from unauthorized access.
+> **📝 Note:** Change `change-me` to your own long, random password. This protects your admin panel from unauthorized access.
 
 This will:
 - Download the UsenetStreamer image
@@ -99,7 +99,7 @@ You should see `usenetstreamer` in the list with status "Up".
 
 1. Open your web browser
 2. Go to: **http://localhost:7000/admin**
-3. In the **"Admin Token"** field, enter the token you set in the docker command (e.g., `MySecretToken123`)
+3. In the **"Admin Token"** field, enter the token you set in the docker command (the one you chose instead of `change-me`)
 4. Click **"Load Configuration"**
 
 ### Step 2: Configure Streaming Mode
@@ -169,7 +169,7 @@ These credentials are used for both health checking NZBs AND for streaming in na
 **Option B: Manual Install**
 1. In Stremio, go to **Settings** → **Addons**
 2. Click the search bar or "Add Addon" button
-3. Paste the manifest URL that the admin panel shows after saving (it contains your stream token)
+3. In the admin panel, click **"Copy Manifest URL"** and paste it here (it contains your stream token)
 4. Click **Install**
 
 ### Step 3: Verify Installation
@@ -214,7 +214,7 @@ Change to a different port:
 ```powershell
 docker stop usenetstreamer
 docker rm usenetstreamer
-docker run -d --name usenetstreamer --restart unless-stopped -p 7001:7000 -v usenetstreamer_config:/data/config -e CONFIG_DIR=/data/config -e STREAMING_MODE=native -e ADDON_BASE_URL=http://localhost:7001 -e ADDON_SHARED_SECRET=MySecretToken123 ghcr.io/sanket9225/usenetstreamer:latest
+docker run -d --name usenetstreamer --restart unless-stopped -p 7001:7000 -v usenetstreamer_config:/data/config -e CONFIG_DIR=/data/config -e STREAMING_MODE=native -e ADDON_BASE_URL=http://localhost:7001 -e ADDON_SHARED_SECRET=change-me ghcr.io/sanket9225/usenetstreamer:latest
 ```
 Then use `http://localhost:7001` everywhere, also as **"Public Base URL"** in the admin panel.
 

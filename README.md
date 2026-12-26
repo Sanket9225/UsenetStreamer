@@ -20,7 +20,7 @@
 ## 🔗 Quick Links
 
 - **Docker image:** `ghcr.io/sanket9225/usenetstreamer:latest`
-- **Admin dashboard:** `https://your-addon-domain/<admin-token (ADDON_SHARED_SECRET)>/admin/`
+- **Admin dashboard:** `https://your-addon-domain/admin/`, then enter your admin token (`ADDON_SHARED_SECRET`)
 - **Manifest template:** `https://your-addon-domain/<stream-token>/manifest.json`
 - **Discord:** [Community chat](https://discord.gg/tUwNjXSZZN)
 - **Sponsor:** [GitHub Sponsors](https://github.com/sponsors/Sanket9225)
@@ -96,6 +96,8 @@
 
 ### Docker (recommended)
 
+Replace `change-me` with your own admin token, for example from `openssl rand -hex 24`. Anyone who can guess it can change your settings.
+
 ```bash
 mkdir -p ~/usenetstreamer-config
 docker run -d --restart unless-stopped \
@@ -103,7 +105,7 @@ docker run -d --restart unless-stopped \
   --log-opt max-size=10m \
   --log-opt max-file=1 \
   -p 7000:7000 \
-  -e ADDON_SHARED_SECRET=super-secret-token \
+  -e ADDON_SHARED_SECRET=change-me \
   -e CONFIG_DIR=/data/config \
   -v ~/usenetstreamer-config:/data/config \
   ghcr.io/sanket9225/usenetstreamer:latest
@@ -125,13 +127,15 @@ services:
         max-size: "10m"
         max-file: "1"
     environment:
-      ADDON_SHARED_SECRET: super-secret-token
+      ADDON_SHARED_SECRET: change-me
       CONFIG_DIR: /data/config
     volumes:
       - ./usenetstreamer-config:/data/config
 ```
 
-Then browse to `https://your-domain/super-secret-token/admin/` to enter your credentials. The `CONFIG_DIR` variable tells the addon to store `runtime-env.json` under the mounted path so your admin settings survive container recreations. The container ships with Node 22, exposes port 7000, and supports both `linux/amd64` and `linux/arm64` thanks to `buildx`.
+`7000:7000` opens the addon to your whole network. On a server that is reachable from the internet, write `127.0.0.1:7000:7000` and put a [reverse proxy with HTTPS](#reverse-proxy--https) in front.
+
+Then browse to `http://<your-server-ip>:7000/admin/`, or to your domain, and enter your admin token to fill in your credentials. The `CONFIG_DIR` variable tells the addon to store `runtime-env.json` under the mounted path so your admin settings survive container recreations. The container ships with Node 22, exposes port 7000, and supports both `linux/amd64` and `linux/arm64` thanks to `buildx`.
 
 ### Infinidysk (the streaming server)
 
@@ -153,7 +157,7 @@ services:
       - ./infinidysk:/config
 ```
 
-Open port 3000, create the admin account and add your Usenet provider. Then fill in the Infinidysk section of the UsenetStreamer dashboard:
+On a server that is reachable from the internet, write `127.0.0.1:3000:3000` here as well. Open port 3000, create the admin account and add your Usenet provider. Then fill in the Infinidysk section of the UsenetStreamer dashboard:
 
 | UsenetStreamer | Where to find it |
 | --- | --- |
@@ -181,14 +185,14 @@ Refer to that guide whenever you need a step-by-step checklist; the rest of this
 
 ## 🛠️ Admin Dashboard
 
-Visit `https://your-addon-domain/<token>/admin/` to:
+Visit `https://your-addon-domain/admin/` and enter your admin token to:
 
 - Load and edit every runtime setting with validation and helpful hints.
 - Trigger connection tests for indexer manager, Infinidysk, and NNTP provider.
 - Copy the ready-to-use manifest URL right after saving.
 - Restart the addon safely once changes are persisted.
 
-The dashboard and stream routes are protected by secret tokens. Rotate secrets/tokens if you ever suspect exposure.
+The dashboard and stream routes are protected by secret tokens. Rotate secrets/tokens if you ever suspect exposure: clear the stream token in the dashboard and save to get a new one (or change it in your Docker settings if you set it there), then install the addon again. Hide the tokens in screenshots, and in every address that you share.
 
 ---
 

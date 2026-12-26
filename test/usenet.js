@@ -124,6 +124,7 @@ class Usenet {
     this.articles = new Map();
     this.sockets = new Set(); // open connections
     this.stalls = false; // start sending an article, and never finish
+    this.commands = []; // every line that was sent to the server
     this.server = net.createServer((socket) => this.serve(socket));
   }
 
@@ -151,6 +152,7 @@ class Usenet {
       const lines = pending.split('\r\n');
       pending = lines.pop();
       lines.forEach((line) => {
+        this.commands.push(line);
         const [command, argument = ''] = line.split(' ');
         const article = this.articles.get(argument.replace(/[<>]/g, ''));
         switch (command.toUpperCase()) {
@@ -200,4 +202,4 @@ class Usenet {
   }
 }
 
-module.exports = { ARTICLE_BYTES, Usenet, rar4, rar5, sevenZip, video };
+module.exports = { ARTICLE_BYTES, Usenet, rar4, rar5, rar5Block, sevenZip, video, vint };

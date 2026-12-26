@@ -108,6 +108,10 @@ const FATAL_INNER_STATUSES = new Set([
  * @param {(entry: object) => ({status: string, details?: object}|null)} options.inspectInner
  *   Looks into an archive stored inside this one; null when its data is out of reach.
  */
+// Archives inside an archive that are opened. The first article of a release
+// reaches one at most.
+const MAX_INNER_ARCHIVES = 3;
+
 function createEntryScan({ password = null, format, inspectInner = () => null }) {
   const sampleEntries = [];
   const innerArchives = [];
@@ -163,8 +167,10 @@ function createEntryScan({ password = null, format, inspectInner = () => null })
 
       let innerPlayable = null;
       let innerUnknown = false;
+      let opened = 0;
       for (const entry of innerArchives) {
-        const inner = inspectInner(entry);
+        const inner = opened < MAX_INNER_ARCHIVES ? inspectInner(entry) : null;
+        if (inner) opened += 1;
         if (inner && FATAL_INNER_STATUSES.has(inner.status)) {
           return { status: inner.status, details: { ...inner.details, insideOf: entry.name } };
         }

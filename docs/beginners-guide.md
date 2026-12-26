@@ -84,7 +84,7 @@ services:
     ports:
       - "127.0.0.1:7000:7000"
     environment:
-      ADDON_SHARED_SECRET: Enter-some-random-string-here-as-token
+      ADDON_SHARED_SECRET: change-me  # your own admin token, e.g. from: openssl rand -hex 24
       ADDON_BASE_URL: https://your-duckdns-subdomain.duckdns.org/
       NZBDAV_URL: http://infinidysk:3000
       NZBDAV_WEBDAV_URL: http://infinidysk:3000
@@ -120,7 +120,7 @@ Then visit the services in your browser:
   - Create the admin account.
   - Add your Usenet provider.
   - Note the API key (**Settings → Automation → Download client → Connection**) and the WebDAV username and password (**Settings → Platform → WebDAV**).
-- `http://localhost:7000/<ADDON_SHARED_SECRET>/admin/` – log in and:
+- `http://localhost:7000/admin/` – log in with your admin token (`ADDON_SHARED_SECRET`) and:
   - Paste the Infinidysk API key and WebDAV login, then test the connection.
   - Either enter Easynews credentials or add direct Newznab endpoints via the built-in presets.
   - Optional: if you still run Prowlarr/NZBHydra somewhere, fill in its URL/API key and toggle whichever indexers you want shared.
@@ -182,4 +182,4 @@ sudo systemctl reload caddy
 
 NZBDav is outdated, and Infinidysk is its successor. [Infinidysk's upgrade guide](https://www.infinidysk.com/v2/upgrade/) brings over your library, API key and WebDAV login. Afterwards, change the two URLs in the UsenetStreamer dashboard if the container has a new name. Everything else stays as it is.
 
-Need more help? Jump into [Discord](https://discord.gg/tUwNjXSZZN) and share screenshots/logs.
+Need more help? Jump into [Discord](https://discord.gg/tUwNjXSZZN) and share screenshots/logs. Hide your tokens, API keys and manifest URL in screenshots.

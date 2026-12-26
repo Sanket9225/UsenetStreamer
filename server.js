@@ -64,7 +64,7 @@ const {
 } = require('./src/utils/publishInfo');
 const { parseReleaseMetadata, LANGUAGE_FILTERS, LANGUAGE_SYNONYMS, QUALITY_FEATURE_PATTERNS } = require('./src/services/metadata/releaseParser');
 const cache = require('./src/cache');
-const { ensureSharedSecret, ensureAdminSecret, ensureStreamToken, getEffectiveStreamToken } = require('./src/middleware/auth');
+const { ensureSharedSecret, ensureAdminSecret, ensureStreamToken, getEffectiveStreamToken, getTokenWarning } = require('./src/middleware/auth');
 const newznabService = require('./src/services/newznab');
 const easynewsService = require('./src/services/easynews');
 const { createSmartPlayRecovery } = require('./src/services/smartPlayRecovery');
@@ -131,6 +131,7 @@ setInterval(() => {
 }, CACHE_JANITOR_INTERVAL_MS).unref();
 
 const app = express();
+app.disable('x-powered-by');
 let currentPort = Number(process.env.PORT || 7000);
 const ADDON_VERSION = '1.8.4';
 const DEFAULT_ADDON_NAME = 'UsenetStreamer';
@@ -215,7 +216,8 @@ h1{color:#f85149;margin-top:0}code{background:#0d1117;padding:2px 6px;border-rad
 <body><div class="box"><h1>Setup Required</h1>
 <p><strong>ADDON_SHARED_SECRET</strong> is not configured. Since v1.7.6 this is mandatory.</p>
 <p>Set it in your Docker environment or <code>.env</code> file:</p>
-<pre><code>ADDON_SHARED_SECRET=your-secret-here</code></pre>
+<pre><code>ADDON_SHARED_SECRET=change-me</code></pre>
+<p>Replace <code>change-me</code> with a long random text of your own.</p>
 <p>Then restart the container. The admin panel and all streaming endpoints will remain locked until this is set.</p></div></body></html>`;
 
 app.use((req, res, next) => {
@@ -276,6 +278,7 @@ adminApiRouter.get('/config', (req, res) => {
   res.json({
     values: maskSensitiveValues(values),
     manifestUrl: computeManifestUrl(),
+    tokenWarning: getTokenWarning(),
     runtimeEnvPath: runtimeEnv.RUNTIME_ENV_FILE,
     debugNewznabSearch: isNewznabDebugEnabled(),
     newznabPresets: newznabService.getAvailableNewznabPresets(),
@@ -731,12 +734,8 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use((req, res, next) => {
-  if (req.path.startsWith('/assets/')) return next();
-  if (req.path.startsWith('/admin') && !req.path.startsWith('/admin/api')) return next();
-  if (/^\/[^/]+\/admin/.test(req.path) && !/^\/[^/]+\/admin\/api/.test(req.path)) return next();
-  return ensureStreamToken(req, res, next);
-});
+// Every route below needs the stream token. Public routes go above this line.
+app.use(ensureStreamToken);
 
 // Additional authentication middleware is registered after admin routes are defined
 
@@ -4794,6 +4793,11 @@ const smartPlayRecovery = createSmartPlayRecovery({
 // contentKey -> number of requests that are starting playback right now
 const smartPlayStarts = new Map();
 
+// What a link of ours stands for: the encrypted part of its address.
+function readLinkParams(req) {
+  return decodeStreamParams(req.params.encodedParams) || {};
+}
+
 function isHeadRequest(req) {
   return (req.method || 'GET').toUpperCase() === 'HEAD';
 }
@@ -4824,23 +4828,18 @@ function sendStreamHead(res, file, title) {
 // When user clicks Smart Play, wait for the first healthy NZB from the background triage session,
 // then proxy the stream. If that stream fails, try the next auto-advance automatically.
 async function handleSmartPlay(req, res) {
-  if (req.params.encodedParams && !req.query.contentKey) {
-    const decoded = decodeStreamParams(req.params.encodedParams);
-    if (decoded && typeof decoded === 'object') {
-      Object.assign(req.query, decoded);
-    }
-  }
+  const params = readLinkParams(req);
   // Per-profile protection — the profile travels in the callback URL (stripped by the
   // middleware). Unknown/absent profile -> global protection (don't break playback).
   const profileEff = req.profileName ? profileManager.getEffectiveConfig(req.profileName) : null;
   const effProtection = resolveRequestProtection(profileEff);
-  const { contentKey, type = 'movie', id = '' } = req.query;
+  const { contentKey, type = 'movie', id = '' } = params;
   if (!contentKey) {
     res.status(400).json({ error: 'Missing contentKey parameter' });
     return;
   }
 
-  const requestedEpisode = parseRequestedEpisode(type, id, req.query || {});
+  const requestedEpisode = parseRequestedEpisode(type, id, params);
 
   const isStart = isStreamStartRequest(req);
   const pinKey = playbackPins.buildPinKey(contentKey);
@@ -4894,8 +4893,7 @@ async function handleSmartPlay(req, res) {
     if (bgSession && isStart) smartPlayRecovery.forgetTarget(contentKey);
     const target = smartPlayRecovery.getTarget(contentKey);
     if (target) {
-      req.query = { ...target, contentKey };
-      return await handleNzbdavStream(req, res);
+      return await streamRelease(req, res, { ...target, contentKey });
     }
     if (!bgSession) {
       const error = new Error('No playable release found');
@@ -5135,25 +5133,23 @@ async function handleSmartPlay(req, res) {
   }
 }
 
-async function handleNzbdavStream(req, res) {
-  // Decode base64url encoded params from path if present
-  if (req.params.encodedParams && !req.query.downloadUrl) {
-    const decoded = decodeStreamParams(req.params.encodedParams);
-    if (decoded && typeof decoded === 'object') {
-      Object.assign(req.query, decoded);
-    }
-  }
+function handleNzbdavStream(req, res) {
+  return streamRelease(req, res, readLinkParams(req));
+}
+
+// `params`: what a link of ours says about the release.
+async function streamRelease(req, res, params) {
   // Per-profile protection — profile travels in the callback URL (stripped by the
   // middleware). Unknown/absent profile -> global protection (don't break playback).
   const profileEff = req.profileName ? profileManager.getEffectiveConfig(req.profileName) : null;
   const effProtection = resolveRequestProtection(profileEff);
-  let { downloadUrl, type = 'movie', id = '', title = 'NZB Stream' } = req.query;
-  const easynewsPayload = typeof req.query.easynewsPayload === 'string' ? req.query.easynewsPayload : null;
-  const declaredSize = Number(req.query.size);
+  let { downloadUrl, type = 'movie', id = '', title = 'NZB Stream' } = params;
+  const easynewsPayload = typeof params.easynewsPayload === 'string' ? params.easynewsPayload : null;
+  const declaredSize = Number(params.size);
 
-  const historyNzoId = req.query.historyNzoId;
+  const historyNzoId = params.historyNzoId;
   if (!downloadUrl && !historyNzoId) {
-    res.status(400).json({ error: 'downloadUrl or historyNzoId query parameter is required' });
+    res.status(400).json({ error: 'Invalid stream link, open the title again to get a new one' });
     return;
   }
   if (!downloadUrl && historyNzoId) {
@@ -5162,13 +5158,13 @@ async function handleNzbdavStream(req, res) {
 
   // Compute cache key outside try so the catch block can cache auto-advance results
   const category = nzbdavService.getNzbdavCategory(type);
-  const requestedEpisode = parseRequestedEpisode(type, id, req.query || {});
+  const requestedEpisode = parseRequestedEpisode(type, id, params);
   const cacheKey = nzbdavService.buildNzbdavCacheKey(downloadUrl, category, requestedEpisode);
   // The release that took this one's place, for this profile and title only.
-  const pinKey = req.query.contentKey ? playbackPins.buildPinKey(req.query.contentKey, cacheKey) : null;
+  const pinKey = params.contentKey ? playbackPins.buildPinKey(params.contentKey, cacheKey) : null;
   const forgetReplacement = (file) => {
     playbackPins.remove(pinKey, file);
-    const { contentKey } = req.query;
+    const { contentKey } = params;
     forgetMount(file.downloadUrl, category, requestedEpisode,
       backgroundTriage.getSession(contentKey) || autoAdvanceQueue.getSession(contentKey));
   };
@@ -5208,13 +5204,13 @@ async function handleNzbdavStream(req, res) {
     let existingSlotHint = historyNzoId
       ? {
         nzoId: historyNzoId,
-        jobName: req.query.historyJobName,
-        category: req.query.historyCategory
+        jobName: params.historyJobName,
+        category: params.historyCategory
       }
       : null;
 
     // Check if health check already blocked this NZB — skip straight to auto-advance
-    const contentKey = req.query.contentKey || null;
+    const contentKey = params.contentKey || null;
     if (effProtection.autoAdvanceEnabled && contentKey) {
       const bgSession = backgroundTriage.getSession(contentKey);
       const fbSession = autoAdvanceQueue.getSession(contentKey);
@@ -5286,7 +5282,7 @@ async function handleNzbdavStream(req, res) {
         requestedEpisode,
         existingSlot: existingSlotHint,
         inlineCachedEntry: inlineEasynewsEntry,
-        indexerId: req.query.indexerId || null,
+        indexerId: params.indexerId || null,
       })
     );
 
@@ -5316,7 +5312,7 @@ async function handleNzbdavStream(req, res) {
       }
 
       // Auto-advance: check if there's a background triage session or auto-advance session with backup NZBs
-      const contentKey = req.query.contentKey || null;
+      const contentKey = params.contentKey || null;
       const bgSession = effProtection.autoAdvanceEnabled && contentKey ? backgroundTriage.getSession(contentKey) : null;
       const fbSession = effProtection.autoAdvanceEnabled && contentKey && !bgSession ? autoAdvanceQueue.getSession(contentKey) : null;
       const activeSession = bgSession || fbSession;
@@ -5432,12 +5428,12 @@ async function handleNzbdavStream(req, res) {
   }
 }
 
-['/:token/nzb/stream/:encodedParams/:filename', '/:token/nzb/stream/:filename', '/nzb/stream/:encodedParams/:filename', '/nzb/stream/:filename', '/:token/nzb/stream', '/nzb/stream'].forEach((route) => {
+['/:token/nzb/stream/:encodedParams/:filename', '/nzb/stream/:encodedParams/:filename'].forEach((route) => {
   app.get(route, handleNzbdavStream);
   app.head(route, handleNzbdavStream);
 });
 
-['/:token/nzb/smartplay/:encodedParams/:filename', '/nzb/smartplay/:encodedParams/:filename', '/:token/nzb/smartplay', '/nzb/smartplay'].forEach((route) => {
+['/:token/nzb/smartplay/:encodedParams/:filename', '/nzb/smartplay/:encodedParams/:filename'].forEach((route) => {
   app.get(route, handleSmartPlay);
   app.head(route, handleSmartPlay);
 });
@@ -5535,9 +5531,8 @@ if (!ADDON_SHARED_SECRET) {
   console.error('[SECURITY] ✖ Set ADDON_SHARED_SECRET in your Docker environment or .env file and restart.');
 } else if (ADDON_STREAM_TOKEN && ADDON_STREAM_TOKEN !== ADDON_SHARED_SECRET) {
   console.log('[SECURITY] ✓ Admin token and stream token are separate — good.');
-} else {
-  console.log('[SECURITY] ✓ ADDON_SHARED_SECRET is set.');
 }
+if (getTokenWarning()) console.warn(`[SECURITY] ⚠ ${getTokenWarning()}`);
 
 // Fetch real caps for all enabled indexers in the background at startup
 if (NEWZNAB_ENABLED && ACTIVE_NEWZNAB_CONFIGS.length > 0) {

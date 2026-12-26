@@ -17,11 +17,17 @@ async function listen(server) {
   return server.address().port;
 }
 
+// Below the ports that the system hands out: another program could be given it
+// before server.js listens on it.
 async function getFreePort() {
+  const port = 20000 + Math.floor(Math.random() * 12000);
   const server = http.createServer();
-  const port = await listen(server);
+  const isFree = await new Promise((resolve) => {
+    server.on('error', () => resolve(false));
+    server.listen(port, '0.0.0.0', () => resolve(true));
+  });
   await new Promise((resolve) => server.close(resolve));
-  return port;
+  return isFree ? port : getFreePort();
 }
 
 function readBody(req) {
@@ -217,7 +223,7 @@ async function startWorld(t, settings = {}) {
     async play(url, range = 'bytes=0-', options = {}) {
       const response = await fetch(url, { headers: { range }, ...options });
       const body = await response.text();
-      return { status: response.status, body, file: /\[([^\]]+)\]/.exec(body)?.[1] };
+      return { status: response.status, body, file: /\[([\w.-]{2,})\]/.exec(body)?.[1] };
     },
   };
   return world;

@@ -90,7 +90,9 @@ function saveIndex() {
   try {
     ensureDir();
     const entries = Array.from(index.values());
-    fs.writeFileSync(indexPath, JSON.stringify(entries, null, 2), 'utf8');
+    // `mode` only counts for a new file.
+    fs.writeFileSync(indexPath, JSON.stringify(entries, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.chmodSync(indexPath, 0o600);
   } catch (err) {
     console.warn('[DISK-CACHE] Failed to save index:', err.message);
   }

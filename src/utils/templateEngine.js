@@ -19,6 +19,13 @@
         return `${minutes}m ${seconds}s`;
     }
 
+    // A value goes into the text as it is, also when there are braces in it.
+    const SYNTAX = '{}|';
+    const hideSyntax = (value) => String(value)
+        .replace(/[{}|]/g, (char) => String.fromCharCode(0xE000 + SYNTAX.indexOf(char)));
+    const showSyntax = (text) => text
+        .replace(/[\uE000-\uE002]/g, (char) => SYNTAX[char.charCodeAt(0) - 0xE000]);
+
     function titleCase(str) {
         if (!str) return '';
         return str.toLowerCase().split(' ').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
@@ -149,7 +156,7 @@
                 return value ? trueVal : falseVal;
             }
 
-            return value !== undefined && value !== null ? String(value) : '';
+            return value !== undefined && value !== null ? hideSyntax(value) : '';
         }
 
         render(template) {
@@ -167,7 +174,7 @@
 
             // Cleanup empty lines — split by newline, drop pure-whitespace
             // lines, rejoin.
-            return result.split('\n')
+            return showSyntax(result).split('\n')
                 .filter(line => line.trim() !== '')
                 .join('\n');
         }
