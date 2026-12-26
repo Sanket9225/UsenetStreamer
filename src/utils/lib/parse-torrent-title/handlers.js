@@ -1855,7 +1855,7 @@ exports.handlers = [
     },
     {
         field: 'languages',
-        pattern: /\b\[?(?:VF[FQRIB2]?\]?\b|(?:VOST)?FR2?)\b/,
+        pattern: /\b\[?(?:VF[FQRIiB2]?\]?\b|(?:VOST)?FR2?)\b/,
         transform: (0, transforms_js_1.toValueSet)('fr'),
         keepMatching: true,
         remove: true

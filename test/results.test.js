@@ -57,6 +57,8 @@ test('languages come from the indexer when the name has none', () => {
   assert.deepStrictEqual(describe(RELEASE, ['English', 'French']), ['en,fr', 'Dual Audio,Original']);
   assert.deepStrictEqual(describe(RELEASE, ['Tegulu', 'Deutsch', 'Hindi', 'Klingon', 'Hindi']), ['te,de,hi', 'Multi']);
   assert.deepStrictEqual(describe('Mock.Movie.2024.MULTi.1080p.WEB.H264-GRP', ['English', 'French']), ['en,fr', 'Multi,Dubbed,Original']);
+  // French groups write VFi as often as VFI.
+  ['VFi', 'VFI', 'VFF'].forEach((tag) => assert.strictEqual(describe(`Mock.Movie.2024.MULTi.${tag}.1080p.WEB.H264-GRP`)[0], 'fr'));
   // The name has the last word.
   assert.deepStrictEqual(describe('Mock.Movie.2024.GERMAN.1080p.WEB.H264-GRP', ['English', 'French']), ['de', '']);
   // English alone only says something about a title from elsewhere.
