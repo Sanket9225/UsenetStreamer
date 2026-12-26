@@ -122,6 +122,18 @@ function matchesAnyPattern(targets, patterns) {
   return false;
 }
 
+/**
+ * One excluded language is enough to drop a release that is named after it. When
+ * only the indexer lists the languages, all of them have to be excluded: a
+ * release with English and French audio is still of use without French.
+ */
+function hasExcludedLanguage(stream, excluded) {
+  if (!excluded) return false;
+  if (!stream.namedLanguageTags) return listHasOverlapWithSynonyms(getStreamLanguages(stream), excluded, LANGUAGE_SYNONYMS);
+  return listHasOverlapWithSynonyms(stream.namedLanguageTags, excluded, LANGUAGE_SYNONYMS)
+    || stream.languages.every((language) => excluded.has(canonicalize(language, LANGUAGE_SYNONYMS)));
+}
+
 function getTargetStrings(stream) {
   const out = [];
   for (const field of ['title', 'normalizedTitle', 'group', 'releaseGroup', 'indexer']) {
@@ -201,7 +213,7 @@ function filterStreams(streams, filters = {}, opts = {}) {
     if (listHasOverlap(getStreamVisualTags(stream), excludedSets.visualTags)) return drop(stream, 'excluded:visualTag');
     if (listHasOverlapWithSynonyms(getStreamAudioTags(stream), excludedSets.audioTags, AUDIO_SYNONYMS)) return drop(stream, 'excluded:audioTag');
     if (listHasOverlapWithSynonyms(getStreamAudioChannels(stream), excludedSets.audioChannels, AUDIO_CHANNEL_SYNONYMS)) return drop(stream, 'excluded:audioChannel');
-    if (listHasOverlapWithSynonyms(getStreamLanguages(stream), excludedSets.languages, LANGUAGE_SYNONYMS)) return drop(stream, `excluded:language=${(getStreamLanguages(stream) || []).join('|')}`);
+    if (hasExcludedLanguage(stream, excludedSets.languages)) return drop(stream, `excluded:language=${(getStreamLanguages(stream) || []).join('|')}`);
 
     // Numeric ranges
     if (!inRange(getStreamSize(stream), ranges.size)) return drop(stream, `range:size=${getStreamSize(stream)}`);

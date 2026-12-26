@@ -13,6 +13,7 @@ const autoAdvanceQueue = require('./autoAdvanceQueue');
 
 const TRIAGE_BATCH_DELAY_MS = 500;
 const DEFAULT_MAX_EVALUATE = 12;
+const SELECTION_PATIENCE_MS = 10000; // how long a replacement waits for the first health checks
 const MAX_CONSECUTIVE_FAILED_BATCHES = 3; // bail if N batches in a row produce 0 health checks
 
 // Session retention: keep the (light, post-triage) session records around for
@@ -169,8 +170,8 @@ class BackgroundTriageSession {
    * Wait for the first ready-to-play NZB. Delegates to the auto-advance queue.
    * If no auto-advance session yet (triage still running), waits for one to be created.
    *
-   * In top-ranked mode, waits for triage to complete before activating the pipeline
-   * so we can prioritize the highest-ranked verified NZB by original sort order.
+   * In top-ranked mode, waits for triage to complete before activating the pipeline,
+   * which then starts with the highest-ranked verified NZB.
    */
   async waitForReady(timeoutMs = 240000) {
     const deadline = Date.now() + timeoutMs;
@@ -205,13 +206,6 @@ class BackgroundTriageSession {
       while (!this.selectionReady && !this.closed && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
-      if (this.verifiedUrls.length > 0 && !this.autoAdvanceSession.activated) {
-        const bestCandidate = this.getBestVerified();
-        if (bestCandidate) {
-          this.autoAdvanceSession.prioritizeCandidate(bestCandidate.downloadUrl);
-          console.log(`[BG-TRIAGE] Top-ranked mode — prioritized: ${bestCandidate.title}`);
-        }
-      }
     }
 
     const remaining = deadline - Date.now();
@@ -222,6 +216,28 @@ class BackgroundTriageSession {
     // `return await` (not bare return) so the in-use counter stays held until
     // the delegated wait actually resolves/rejects.
     return await this.autoAdvanceSession.waitForReady(remaining);
+    } finally {
+      this.activeWaiters -= 1;
+    }
+  }
+
+  /**
+   * A release the user picked does not play: wait for the closest healthy one in
+   * the list. See AutoAdvanceSession.waitForReplacement.
+   */
+  async waitForReplacement(failedUrl, timeoutMs = 60000) {
+    const start = Date.now();
+    this.activeWaiters += 1;
+    try {
+      // Small releases pass the health check first, so give the others a moment.
+      const isWaiting = () => {
+        if (this.closed || this.triageComplete || Date.now() - start > timeoutMs) return false;
+        return !this.autoAdvanceSession || (!this.selectionReady && Date.now() - start < SELECTION_PATIENCE_MS);
+      };
+      while (isWaiting()) await new Promise((resolve) => setTimeout(resolve, 300));
+      if (!this.autoAdvanceSession) throw new Error('No other NZB passed the health check');
+      const remainingMs = Math.max(0, timeoutMs - (Date.now() - start));
+      return await this.autoAdvanceSession.waitForReplacement(failedUrl, this._getRank(failedUrl), remainingMs);
     } finally {
       this.activeWaiters -= 1;
     }
@@ -602,7 +618,6 @@ class BackgroundTriageSession {
           } else {
             // Verified wins (or no mounted candidate) — prefetch it.
             if (smartPlayMode === 'top-ranked') {
-              this.autoAdvanceSession.prioritizeCandidate(bestVerified.downloadUrl);
               console.log(`[BG-TRIAGE] Top-ranked prefetch: mounted-rank=${mountedRank === Infinity ? 'none' : mountedRank}, verified-rank=${verifiedRank}, activating verified: ${bestVerified.title}`);
             }
             console.log(`[BG-TRIAGE] Activating auto-advance session to pre-queue verified NZB for ${this.contentKey}`);
@@ -675,6 +690,7 @@ class BackgroundTriageSession {
       size: candidate.size,
       indexerId: candidate.indexerId || null,
       triageStatus: 'verified',
+      rank: this._getRank(candidate.downloadUrl),
     };
 
     if (!this.autoAdvanceSession) {

@@ -2,8 +2,8 @@
 //
 // Profiles are named override sets that share all global config (creds, indexers,
 // NZBDav, NNTP, TMDb/TVDB, proxy, caches) but each override a small fixed set of
-// categories: addon name, stream-protection mode, sorting, filtering, naming,
-// and Stremio catalog limit.
+// categories: addon name, stream-protection mode, which of the indexers to
+// search, sorting, filtering, naming, and Stremio catalog limit.
 //
 // Storage: flat numbered-slot keys in runtime-env.json (mirrors the per-indexer
 // NEWZNAB_<FIELD>_<NN> pattern, but number-first for readability so a profile's
@@ -30,6 +30,7 @@ const PROFILE_OVERRIDES = {
   ADDON_NAME: 'ADDON_NAME',
   STREAMING_MODE: 'STREAMING_MODE',
   STREAM_PROTECTION: 'NZB_STREAM_PROTECTION',
+  INDEXERS: 'NZB_SEARCH_SOURCES',
   SORT_ORDER: 'NZB_SORT_ORDER',
   SORT_ORDER_MOVIES: 'NZB_SORT_ORDER_MOVIES',
   SORT_ORDER_SERIES: 'NZB_SORT_ORDER_SERIES',

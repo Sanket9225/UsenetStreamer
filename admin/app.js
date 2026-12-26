@@ -1172,6 +1172,7 @@
     applyLanguageSelectionsFromHidden();
     applyQualitySelectionsFromHidden();
     applySortOrderFromHidden();
+    applySearchSourcesFromHidden();
     refreshAllChipPickers();
     applyTmdbLanguageSelectionsFromHidden();
     syncTmdbLanguageControls();
@@ -1884,6 +1885,36 @@
   const profileMultiInstallWarning = document.getElementById('profileMultiInstallWarning');
   const profileSections = Array.from(configForm.querySelectorAll('[data-profile-section]'));
 
+  // The indexers a profile searches: checkboxes that fill the hidden field.
+  const searchSourceOptions = document.getElementById('searchSourceOptions');
+  const searchSourcesInput = configForm.querySelector('input[name="NZB_SEARCH_SOURCES"]');
+  function getSelectedSources() {
+    return searchSourcesInput.value.split(',').map((id) => id.trim()).filter(Boolean);
+  }
+  function renderSearchSources(sources) {
+    searchSourceOptions.innerHTML = '';
+    sources.forEach(({ id, name }) => {
+      const label = document.createElement('label');
+      label.className = 'checkbox';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = id;
+      const text = document.createElement('span');
+      text.textContent = name;
+      label.append(box, ' ', text);
+      searchSourceOptions.appendChild(label);
+    });
+    applySearchSourcesFromHidden();
+  }
+  function applySearchSourcesFromHidden() {
+    const selected = getSelectedSources();
+    searchSourceOptions.querySelectorAll('input').forEach((box) => { box.checked = selected.includes(box.value); });
+  }
+  searchSourceOptions.addEventListener('change', () => {
+    const boxes = Array.from(searchSourceOptions.querySelectorAll('input'));
+    searchSourcesInput.value = boxes.filter((box) => box.checked).map((box) => box.value).join(',');
+  });
+
   function profileFieldNames() { return Object.values(profileOverrideMap); }
   function globalKeyToSuffix() {
     const inv = {};
@@ -1900,6 +1931,7 @@
     try {
       const data = await apiRequest('/admin/api/profiles');
       profileOverrideMap = data.overrideMap || {};
+      renderSearchSources(data.searchSources || []);
       knownProfiles = data.profiles || [];
       renderProfileTabs();
     } catch (e) { /* profiles are optional; ignore */ }

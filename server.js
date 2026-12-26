@@ -69,7 +69,7 @@ const newznabService = require('./src/services/newznab');
 const easynewsService = require('./src/services/easynews');
 const { createSmartPlayRecovery } = require('./src/services/smartPlayRecovery');
 const { resolveDownloadRoute, fetchNzb } = require('./src/services/downloadRoute');
-const { toFiniteNumber, toPositiveInt, toBoolean, parseCommaList, parsePathList, normalizeSortMode, resolvePreferredLanguages, resolveLanguageLabel, resolveLanguageLabels, toSizeBytesFromGb, toSizeBytesFromMb, collectConfigValues, computeManifestUrl, stripTrailingSlashes, decodeBase64Value, deriveSortOrder } = require('./src/utils/config');
+const { toFiniteNumber, toPositiveInt, toSampleCount, toBoolean, parseCommaList, parsePathList, normalizeSortMode, resolvePreferredLanguages, resolveLanguageLabel, resolveLanguageLabels, toSizeBytesFromGb, toSizeBytesFromMb, collectConfigValues, computeManifestUrl, stripTrailingSlashes, decodeBase64Value, deriveSortOrder } = require('./src/utils/config');
 const { normalizeReleaseTitle, parseRequestedEpisode, isVideoFileName, fileMatchesEpisode, normalizeNzbdavPath, inferMimeType, normalizeIndexerToken, nzbMatchesIndexer, cleanSpecialSearchTitle, parseFilterList, normalizeResolutionToken } = require('./src/utils/parsers');
 const { sanitizeErrorForClient, TRIAGE_FINAL_STATUSES, isTriageFinalStatus, buildStreamCacheKey, restoreTriageDecisions, extractTriageOverrides, sleep, annotateNzbResult, applyMaxSizeFilter, prepareSortedResults, getPreferredLanguageMatch, getPreferredLanguageMatches, triageStatusRank, buildTriageTitleMap, prioritizeTriageCandidates, triageDecisionsMatchStatuses, sanitizeDecisionForCache, serializeFinalNzbResults, restoreFinalNzbResults, safeStat, formatStreamTitle } = require('./src/utils/helpers');
 const { maskSensitiveValues, unsentinelValues, CREDENTIAL_MASK_SENTINEL, SENSITIVE_KEYS, SENSITIVE_KEY_PATTERNS, isSensitiveKey } = require('./src/utils/credentialMask');
@@ -108,6 +108,7 @@ const specialMetadata = require('./src/services/specialMetadata');
 const tmdbService = require('./src/services/tmdb');
 const tvdbService = require('./src/services/tvdb');
 const airDates = require('./src/services/airDates');
+const searchSources = require('./src/services/searchSources');
 const animeDatabase = require('./src/services/animeDatabase');
 const autoAdvanceQueue = require('./src/services/autoAdvanceQueue');
 const backgroundTriage = require('./src/services/backgroundTriage');
@@ -499,7 +500,8 @@ function findFreeProfileSlot(source = process.env) {
   return null;
 }
 
-adminApiRouter.get('/profiles', (req, res) => {
+adminApiRouter.get('/profiles', async (req, res) => {
+  const managerIndexers = await indexerService.listManagerIndexers().catch(() => []);
   res.json({
     profiles: Array.from(profileManager.getProfiles().values()),
     maxProfiles: profileManager.MAX_PROFILES,
@@ -507,6 +509,11 @@ adminApiRouter.get('/profiles', (req, res) => {
     // suffix -> global env key (= the admin form field name). The UI uses this to map
     // a profile's overrides onto the existing form fields, and back on save.
     overrideMap: profileManager.PROFILE_OVERRIDES,
+    searchSources: searchSources.listSearchSources({
+      ...getActiveSources(),
+      managerName: { prowlarr: 'Prowlarr', nzbhydra: 'NZBHydra' }[INDEXER_MANAGER] || '',
+      managerIndexers,
+    }),
   });
 });
 
@@ -914,8 +921,8 @@ let TRIAGE_NNTP_CONFIG = buildTriageNntpConfig();
 let TRIAGE_MAX_DECODED_BYTES = toPositiveInt(process.env.NZB_TRIAGE_MAX_DECODED_BYTES, 32 * 1024);
 let TRIAGE_NNTP_MAX_CONNECTIONS = toPositiveInt(process.env.NZB_TRIAGE_MAX_CONNECTIONS, 12);
 let TRIAGE_MAX_PARALLEL_NZBS = toPositiveInt(process.env.NZB_TRIAGE_MAX_PARALLEL_NZBS, 16);
-let TRIAGE_STAT_SAMPLE_COUNT = 0;
-let TRIAGE_ARCHIVE_SAMPLE_COUNT = 1;
+let TRIAGE_STAT_SAMPLE_COUNT = toSampleCount(process.env.NZB_TRIAGE_STAT_SAMPLE_COUNT, 0);
+let TRIAGE_ARCHIVE_SAMPLE_COUNT = toSampleCount(process.env.NZB_TRIAGE_ARCHIVE_SAMPLE_COUNT, 1);
 let TRIAGE_REUSE_POOL = toBoolean(process.env.NZB_TRIAGE_REUSE_POOL, true);
 let TRIAGE_NNTP_KEEP_ALIVE_MS = toPositiveInt(process.env.NZB_TRIAGE_NNTP_KEEP_ALIVE_MS, 0);
 let TRIAGE_PREFETCH_FIRST_VERIFIED = toBoolean(process.env.NZB_TRIAGE_PREFETCH_FIRST_VERIFIED, true);
@@ -1187,6 +1194,8 @@ function rebuildRuntimeConfig({ log = true } = {}) {
   TRIAGE_MAX_DECODED_BYTES = toPositiveInt(process.env.NZB_TRIAGE_MAX_DECODED_BYTES, 32 * 1024);
   TRIAGE_NNTP_MAX_CONNECTIONS = toPositiveInt(process.env.NZB_TRIAGE_MAX_CONNECTIONS, 12);
   TRIAGE_MAX_PARALLEL_NZBS = toPositiveInt(process.env.NZB_TRIAGE_MAX_PARALLEL_NZBS, 16);
+  TRIAGE_STAT_SAMPLE_COUNT = toSampleCount(process.env.NZB_TRIAGE_STAT_SAMPLE_COUNT, 0);
+  TRIAGE_ARCHIVE_SAMPLE_COUNT = toSampleCount(process.env.NZB_TRIAGE_ARCHIVE_SAMPLE_COUNT, 1);
   TRIAGE_REUSE_POOL = toBoolean(process.env.NZB_TRIAGE_REUSE_POOL, true);
   TRIAGE_NNTP_KEEP_ALIVE_MS = toPositiveInt(process.env.NZB_TRIAGE_NNTP_KEEP_ALIVE_MS, 0);
   TRIAGE_BASE_OPTIONS = {
@@ -1346,7 +1355,7 @@ ADMIN_CONFIG_KEYS.push(
   'NZB_AIO_SORT_CONFIG',
 );
 
-function executeManagerPlanWithBackoff(plan, skipManager = false) {
+function executeManagerPlanWithBackoff(plan, skipManager = false, indexerIds = null) {
   if (skipManager || INDEXER_MANAGER === 'none') {
     return Promise.resolve({ results: [] });
   }
@@ -1358,8 +1367,7 @@ function executeManagerPlanWithBackoff(plan, skipManager = false) {
     console.warn(`${INDEXER_LOG_PREFIX} Skipping manager search during backoff (${remaining}s remaining)`);
     return Promise.resolve({ results: [], errors: [`manager backoff (${remaining}s remaining)`] });
   }
-  return indexerService.executeIndexerPlan(plan)
-    .then((data) => ({ results: Array.isArray(data) ? data : [] }))
+  return indexerService.executeIndexerPlan(plan, indexerIds)
     .catch((error) => {
       if (INDEXER_MANAGER_BACKOFF_ENABLED) {
         indexerManagerUnavailableUntil = Date.now() + (INDEXER_MANAGER_BACKOFF_SECONDS * 1000);
@@ -1369,14 +1377,22 @@ function executeManagerPlanWithBackoff(plan, skipManager = false) {
     });
 }
 
-function executeNewznabPlan(plan) {
+function getActiveSources() {
+  return {
+    indexers: NEWZNAB_ENABLED ? ACTIVE_NEWZNAB_CONFIGS : [],
+    manager: INDEXER_MANAGER !== 'none',
+    easynews: easynewsService.isEasynewsEnabled(),
+  };
+}
+
+function executeNewznabPlan(plan, configs = ACTIVE_NEWZNAB_CONFIGS) {
   const debugEnabled = isNewznabDebugEnabled();
   const endpointLogEnabled = isNewznabEndpointLoggingEnabled();
   const planSummary = summarizeNewznabPlan(plan);
-  if (!NEWZNAB_ENABLED || ACTIVE_NEWZNAB_CONFIGS.length === 0) {
+  if (!NEWZNAB_ENABLED || configs.length === 0) {
     logNewznabDebug('Skipping search plan because direct Newznab is disabled or no configs are available', {
       enabled: NEWZNAB_ENABLED,
-      activeConfigs: ACTIVE_NEWZNAB_CONFIGS.length,
+      activeConfigs: configs.length,
       plan: planSummary,
     });
     return Promise.resolve({ results: [], errors: [], endpoints: [] });
@@ -1385,7 +1401,7 @@ function executeNewznabPlan(plan) {
   if (debugEnabled) {
     logNewznabDebug('Dispatching search plan', {
       plan: planSummary,
-      indexers: ACTIVE_NEWZNAB_CONFIGS.map((config) => ({
+      indexers: configs.map((config) => ({
         id: config.id,
         name: config.displayName || config.endpoint,
         endpoint: config.endpoint,
@@ -1394,7 +1410,7 @@ function executeNewznabPlan(plan) {
     });
   }
 
-  return newznabService.searchNewznabIndexers(plan, ACTIVE_NEWZNAB_CONFIGS, {
+  return newznabService.searchNewznabIndexers(plan, configs, {
     filterNzbOnly: NEWZNAB_FILTER_NZB_ONLY,
     debug: debugEnabled,
     logEndpoints: endpointLogEnabled,
@@ -1570,7 +1586,11 @@ const handleEasynewsNzbDownload = createEasynewsHandler(getRouteConfig);
   app.get(route, manifestHandler);
 });
 
-['/catalog/:type/:id.json', '/:token/catalog/:type/:id.json'].forEach((route) => {
+// Stremio puts what it wants to skip into the path: /catalog/movie/<id>/skip=20.json
+[
+  '/catalog/:type/:id.json', '/:token/catalog/:type/:id.json',
+  '/catalog/:type/:id/:extra.json', '/:token/catalog/:type/:id/:extra.json',
+].forEach((route) => {
   app.get(route, catalogHandler);
 });
 
@@ -1617,7 +1637,10 @@ async function streamHandler(req, res) {
   // links — manager links are usually local/HTTP and unplayable). On HTTPS, native serves
   // via the /nzb/fetch proxy so the manager is fine. nzbdav profiles + the default are
   // unaffected (false — the instance INDEXER_MANAGER already reflects native-instance HTTP).
-  const effSkipManager = effStreamingMode === 'native' && !/^https:/i.test(ADDON_BASE_URL) && INDEXER_MANAGER !== 'none';
+  // A profile can limit the search to some of the indexers.
+  const effSources = searchSources.selectSearchSources(profileEff?.config.NZB_SEARCH_SOURCES, getActiveSources());
+  const effSkipManager = !effSources.manager
+    || (effStreamingMode === 'native' && !/^https:/i.test(ADDON_BASE_URL) && INDEXER_MANAGER !== 'none');
   console.log(`[REQUEST] Received request for ${type} ID: ${id}`, { ts: new Date(requestStartTs).toISOString() });
   let triagePrewarmPromise = null;
 
@@ -2290,8 +2313,8 @@ async function streamHandler(req, res) {
           console.log(`${INDEXER_LOG_PREFIX} Dispatching early ID plan`, plan);
           const planStartTs = Date.now();
           return Promise.allSettled([
-            executeManagerPlanWithBackoff(plan, effSkipManager),
-            executeNewznabPlan(plan),
+            executeManagerPlanWithBackoff(plan, effSkipManager, effSources.managerIndexers),
+            executeNewznabPlan(plan, effSources.indexers),
           ]).then((settled) => ({ plan, settled, startTs: planStartTs, endTs: Date.now() }));
         }));
       }
@@ -2373,8 +2396,8 @@ async function streamHandler(req, res) {
             console.log(`${INDEXER_LOG_PREFIX} Added Cinemeta TVDB ID plan`, { tvdb: metaIds.tvdb });
             const planStartTs = Date.now();
             idSearchPromises.push(Promise.allSettled([
-              executeManagerPlanWithBackoff(searchPlans[searchPlans.length - 1], effSkipManager),
-              executeNewznabPlan(searchPlans[searchPlans.length - 1]),
+              executeManagerPlanWithBackoff(searchPlans[searchPlans.length - 1], effSkipManager, effSources.managerIndexers),
+              executeNewznabPlan(searchPlans[searchPlans.length - 1], effSources.indexers),
             ]).then((settled) => ({
               plan: searchPlans[searchPlans.length - 1],
               settled,
@@ -2611,7 +2634,7 @@ async function streamHandler(req, res) {
         console.log(`${INDEXER_LOG_PREFIX} Using manager default indexer selection`);
       }
 
-      if (easynewsService.isEasynewsEnabled()) {
+      if (effSources.easynews) {
         const animeSearchableTitles = (isAnimeRequest && animeResolved?.titles)
           ? animeDatabase.getSearchableTitles(animeResolved.titles)
           : [];
@@ -2923,8 +2946,8 @@ async function streamHandler(req, res) {
         const planExecutions = plans.map((plan) => {
           console.log(`${INDEXER_LOG_PREFIX} Dispatching plan`, plan);
           return Promise.allSettled([
-            executeManagerPlanWithBackoff(plan, effSkipManager),
-            executeNewznabPlan(plan),
+            executeManagerPlanWithBackoff(plan, effSkipManager, effSources.managerIndexers),
+            executeNewznabPlan(plan, effSources.indexers),
           ]).then((settled) => {
             const managerSet = settled[0];
             const newznabSet = settled[1];
@@ -4503,28 +4526,8 @@ async function streamHandler(req, res) {
       && effStreamingMode !== 'native' && finalNzbResults.length > 1) {
       const existingAutoAdvance = autoAdvanceQueue.getSession(contentKey);
       if (!existingAutoAdvance) {
-        // When triage ran, put verified NZBs first so auto-advance prefers them
-        let orderedResults = finalNzbResults;
-        if (triageDecisions && triageDecisions.size > 0) {
-          const verified = [];
-          const unverified = [];
-          const blocked = [];
-          for (const r of finalNzbResults) {
-            const decision = triageDecisions.get(r.downloadUrl);
-            if (decision && decision.status === 'verified') {
-              verified.push(r);
-            } else if (decision && decision.status === 'blocked') {
-              blocked.push(r);
-            } else {
-              unverified.push(r);
-            }
-          }
-          orderedResults = [...verified, ...unverified, ...blocked];
-          if (verified.length > 0 || blocked.length > 0) {
-            console.log(`[AUTO-ADVANCE] Reordered candidates: ${verified.length} verified first, then ${unverified.length} unverified, then ${blocked.length} blocked last`);
-          }
-        }
-        const autoAdvanceCandidates = orderedResults.map((r) => {
+        // The session itself puts verified NZBs first and blocked ones last.
+        const autoAdvanceCandidates = finalNzbResults.map((r, rank) => {
           const decision = triageDecisions ? triageDecisions.get(r.downloadUrl) : null;
           return {
             downloadUrl: r.downloadUrl,
@@ -4533,6 +4536,7 @@ async function streamHandler(req, res) {
             size: r.size,
             indexerId: r.indexerId || r.indexer || null,
             triageStatus: decision?.status || 'not-run',
+            rank,
           };
         });
         const queueToNzbdavAutoAdvance = async (candidate) => {
@@ -4934,11 +4938,8 @@ async function handleSmartPlay(req, res) {
       const bestVerified = playable.bestVerified || bgSession.getBestVerified();
       if (bestVerified) {
         console.log(`[SMART-PLAY] Top-ranked mode — queueing best verified NZB (rank=${bgSession._getRank(bestVerified.downloadUrl)}): ${bestVerified.title}`);
-        if (bgSession.autoAdvanceSession) {
-          bgSession.autoAdvanceSession.prioritizeCandidate(bestVerified.downloadUrl);
-          if (!bgSession.autoAdvanceSession.activated) {
-            bgSession.autoAdvanceSession.activate();
-          }
+        if (bgSession.autoAdvanceSession && !bgSession.autoAdvanceSession.activated) {
+          bgSession.autoAdvanceSession.activate();
         }
       } else {
         console.warn(`[SMART-PLAY] Top-ranked mode — no verified candidates found for ${contentKey}`);
@@ -5229,10 +5230,10 @@ async function handleNzbdavStream(req, res) {
       // failure falls through to an error below so the player restarts from 0.
       if (activeSession && isStreamStartRequest(req) && !res.headersSent) {
         console.log(`[AUTO-ADVANCE] Attempting auto-advance for ${contentKey}...`);
-        // Mark the clicked URL as failed
-        activeSession.markFailed(downloadUrl);
         try {
-          const autoAdvanceSlot = await activeSession.waitForReady(60000);
+          const autoAdvanceSlot = bgSession
+            ? await bgSession.waitForReplacement(downloadUrl, 60000)
+            : await fbSession.waitForReplacement(downloadUrl, null, 60000);
           console.log(`[AUTO-ADVANCE] Using auto-advance: ${autoAdvanceSlot.title || autoAdvanceSlot.downloadUrl}`);
 
           // If the slot was marked externally ready (e.g. by prefetch), it only has

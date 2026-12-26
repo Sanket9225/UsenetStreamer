@@ -17,6 +17,40 @@ function canonicalizeLanguage(value) {
   return LANGUAGE_SYNONYMS[s] || s;
 }
 
+const LANGUAGE_CODES = new Map();
+Object.entries(LANGUAGE_SYNONYMS).forEach(([alias, language]) => {
+  if (alias.length === 2 && !LANGUAGE_CODES.has(language)) LANGUAGE_CODES.set(language, alias);
+});
+
+/**
+ * The audio languages an indexer lists for a release, for names that do not say.
+ * English alone tells nothing about an English title: such releases are hardly
+ * ever labelled, so the few that are would only be sorted apart from the rest.
+ */
+function getIndexerLanguages(result, originalLanguage) {
+  const codes = (result.indexerLanguages || [])
+    .map((language) => LANGUAGE_CODES.get(canonicalizeLanguage(language)))
+    .filter(Boolean);
+  const unique = [...new Set(codes)];
+  const isPlainEnglish = unique.length === 1 && unique[0] === 'en';
+  if (isPlainEnglish && (!originalLanguage || canonicalizeLanguage(originalLanguage) === 'english')) return [];
+  return unique;
+}
+
+/** Adds the indexer's languages to the parsed name, with the tags that follow from them. */
+function applyIndexerLanguages(metadata, languages) {
+  if (languages.length === 0 || metadata.languages.length > 0) return metadata;
+  const tags = metadata.inferredLanguages.filter((tag) => tag !== 'Unknown');
+  const counted = languages.length === 1 || tags.includes('Multi') ? [] : [languages.length === 2 ? 'Dual Audio' : 'Multi'];
+  return {
+    ...metadata,
+    languages,
+    inferredLanguages: [...tags, ...counted],
+    // For the language filter: what the name itself says.
+    namedLanguageTags: tags,
+  };
+}
+
 // Minutes of video inside a release, or null when that is unknown.
 function estimateReleaseRuntime(metadata, { runtimeMinutes = null, seasonRuntimeMinutes = null, isSeries = false }) {
   if (!isSeries) return runtimeMinutes;
@@ -47,7 +81,10 @@ function estimateReleaseRuntime(metadata, { runtimeMinutes = null, seasonRuntime
  */
 function annotateNzbResult(result, sortIndex = 0, context = {}) {
   if (!result || typeof result !== 'object') return result;
-  const metadata = parseReleaseMetadata(result.title || '');
+  const metadata = applyIndexerLanguages(
+    parseReleaseMetadata(result.title || ''),
+    getIndexerLanguages(result, context?.originalLanguage),
+  );
   const normalizedTitle = normalizeReleaseTitle(result.title);
   const primaryLanguage = result.language || (Array.isArray(metadata.languages) && metadata.languages.length > 0 ? metadata.languages[0] : null);
   const derivedQualityRank = Number.isFinite(metadata.qualityScore) ? metadata.qualityScore : 0;

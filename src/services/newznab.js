@@ -732,8 +732,8 @@ function ensureArray(value) {
   return Array.isArray(value) ? value : [value];
 }
 
-function buildAttrMap(item) {
-  const map = {};
+function listAttrs(item) {
+  const attrs = [];
   const sources = [];
   const addSource = (source) => {
     if (!source) return;
@@ -757,12 +757,10 @@ function buildAttrMap(item) {
     const name = toTrimmedString(payload.name || payload.Name || payload.field || payload.Field || payload.key || payload.Key).toLowerCase();
     if (!name) return;
     const value = payload.value ?? payload.Value ?? payload.content ?? payload.Content ?? payload['#text'] ?? payload.text;
-    if (value !== undefined && value !== null) {
-      map[name] = value;
-    }
+    if (value !== undefined && value !== null) attrs.push([name, value]);
   });
 
-  return map;
+  return attrs;
 }
 
 function parseGuid(rawGuid) {
@@ -804,13 +802,13 @@ function isLikelyNzb(url) {
   );
 }
 
-function normalizeNewznabItem(item, config, { filterNzbOnly = false } = {}) {
+function normalizeNewznabItem(item, config, { filterNzbOnly = false, useGuidLink = true } = {}) {
   if (!item) return null;
   const parsedGuid = parseGuid(item.guid || item.GUID);
   let downloadUrl = null;
 
   // Prefer GUID when it already points at an NZB (SceneNZBs et al.)
-  if (parsedGuid && isLikelyNzb(parsedGuid)) {
+  if (useGuidLink && parsedGuid && isLikelyNzb(parsedGuid)) {
     downloadUrl = parsedGuid;
   }
 
@@ -834,7 +832,8 @@ function normalizeNewznabItem(item, config, { filterNzbOnly = false } = {}) {
     return null;
   }
 
-  const attrMap = buildAttrMap(item);
+  const attrs = listAttrs(item);
+  const attrMap = Object.fromEntries(attrs);
   const sizeValue = attrMap.size || attrMap.filesize || attrMap['contentlength'] || item.size || item.Size;
   const publishDate = item.pubDate || item.pubdate || attrMap.pubdate || attrMap['publishdate'] || attrMap['usenetdate'];
   const title = toTrimmedString(item.title || item.Title || item.name || downloadUrl);
@@ -850,6 +849,12 @@ function normalizeNewznabItem(item, config, { filterNzbOnly = false } = {}) {
     indexerId: config.dedupeKey,
     _sourceType: 'newznab',
   };
+
+  // Audio languages, one attribute each or all in one: "English - French".
+  const languages = attrs
+    .filter(([name]) => name === 'language')
+    .flatMap(([, value]) => String(value).split(/[,;|/]|\s-\s/));
+  if (languages.length > 0) resolved.indexerLanguages = languages;
 
   if (attrMap.age) resolved.age = attrMap.age;
   if (attrMap.category) resolved.category = attrMap.category;
@@ -877,6 +882,13 @@ function normalizeNewznabItem(item, config, { filterNzbOnly = false } = {}) {
   return resolved;
 }
 
+/**
+ * Asks one indexer.
+ * @param {object} [options]
+ * @param {object} [options.extraParams] - further query parameters
+ * @param {boolean} [options.useGuidLink] - false when the feed is a manager's: its
+ *   own link has to be used, not the one of the indexer behind it
+ */
 async function fetchIndexerResults(config, plan, options) {
   const supportedParams = options.supportedParams instanceof Set ? options.supportedParams : null;
   let effectivePlan = plan;
@@ -896,7 +908,7 @@ async function fetchIndexerResults(config, plan, options) {
       effectivePlan = { ...effectivePlan, rawQuery: null };
     }
   }
-  const params = buildSearchParams(effectivePlan);
+  const params = { ...buildSearchParams(effectivePlan), ...options.extraParams };
   params.apikey = config.apiKey;
   const requestUrl = config.baseUrl || `${config.endpoint}${config.apiPath}`;
   const safeParams = { ...params, apikey: maskApiKey(params.apikey) };
@@ -956,7 +968,7 @@ async function fetchIndexerResults(config, plan, options) {
   const channel = parsed?.channel || parsed?.rss?.channel || parsed?.rss?.Channel || parsed?.rss;
   const itemsRaw = channel?.item || channel?.Item || parsed?.item || [];
   const items = ensureArray(itemsRaw)
-    .map((item) => normalizeNewznabItem(item, config, { filterNzbOnly: options.filterNzbOnly }))
+    .map((item) => normalizeNewznabItem(item, config, options))
     .filter(Boolean);
 
   return { config, items };
@@ -1150,6 +1162,7 @@ module.exports = {
   getDownloadUserAgentForIndexer,
   getProxyForIndexer,
   findIndexerIdByUrl,
+  fetchIndexerResults,
   searchNewznabIndexers,
   testNewznabCaps,
   validateNewznabSearch,

@@ -38,16 +38,38 @@ const MAX_SESSIONS = (() => {
   return 500;
 })();
 const DEFAULT_MAX_ATTEMPTS = 12;
+// How long the closest release may take before another ready one is used.
+const REPLACEMENT_PATIENCE_MS = 20000;
 
 // Active sessions keyed by contentKey (e.g., "movie:tt1234567" or "series:tt1234567:1:1")
 const activeSessions = new Map();
+
+// Healthy releases first, those that failed the health check last.
+function getStatusOrder({ triageStatus }) {
+  if (triageStatus === 'verified') return 0;
+  return triageStatus === 'blocked' ? 2 : 1;
+}
+
+/**
+ * Sorts candidates by their place in the user's list, or by how close they are to
+ * a place in it. Releases that are close to each other are alike in what the user
+ * sorts by, such as resolution and size. Below comes before above.
+ */
+function compareCandidates(place = null) {
+  const getDistance = ({ rank }) => {
+    if (place === null) return rank;
+    return Math.abs(rank - place) + (rank < place ? 0.5 : 0);
+  };
+  return (a, b) => getStatusOrder(a) - getStatusOrder(b) || getDistance(a) - getDistance(b);
+}
 
 // --- Session class ---
 
 class AutoAdvanceSession extends EventEmitter {
   /**
    * @param {string} contentKey - Unique key for this content request
-   * @param {Array} candidates - Ordered list of NZB candidates: [{ downloadUrl, title, category, size, indexerId, triageStatus }]
+   * @param {Array} candidates - NZB candidates: [{ downloadUrl, title, category, size, indexerId, triageStatus, rank }]
+   *   `rank` is the place in the list the user sees, 0 being the top. Default: the order given here.
    * @param {object} options
    * @param {function} options.queueToNzbdav - async (candidate) => { nzoId, jobName, category, viewPath, size, fileName }
    * @param {function} options.getCachedEntry - (downloadUrl) => cachedEntry | null
@@ -59,7 +81,7 @@ class AutoAdvanceSession extends EventEmitter {
     // which adds a slot-ready listener — raise limit to avoid false warnings
     this.setMaxListeners(30);
     this.contentKey = contentKey;
-    this.candidates = candidates.slice(); // defensive copy
+    this.candidates = candidates.map((candidate, index) => ({ rank: index, ...candidate }));
     this.queueToNzbdav = options.queueToNzbdav;
     this.getCachedEntry = options.getCachedEntry || (() => null);
     this.backupCount = options.backupCount ?? 0;
@@ -67,7 +89,8 @@ class AutoAdvanceSession extends EventEmitter {
     this.requestedEpisode = options.requestedEpisode || null;
 
     // State
-    this.cursor = 0;              // Next candidate index to process
+    this.failedRank = null;       // place in the list of the release that was replaced last
+    this.replacements = new Map(); // failed downloadUrl → downloadUrl that took its place
     this.slots = new Map();       // downloadUrl → { status, data, error }
     this.readyQueue = [];         // Ordered list of downloadUrls that are ready (queued to NZBDav)
     this.failedUrls = new Set();  // URLs that have been marked failed
@@ -129,6 +152,59 @@ class AutoAdvanceSession extends EventEmitter {
   }
 
   /**
+   * A release the user picked does not play: wait for the healthy one that is
+   * closest to it in the list. Another one that is ready already, such as a
+   * backup, only takes its place when that takes too long.
+   * @param {string} failedUrl
+   * @param {number|null} failedRank - its place in the list, when known
+   */
+  async waitForReplacement(failedUrl, failedRank, timeoutMs = DEFAULT_READY_TIMEOUT_MS) {
+    this.activeWaiters += 1;
+    try {
+      const knownRank = failedRank ?? this.candidates.find((c) => c.downloadUrl === failedUrl)?.rank;
+      const rank = Number.isFinite(knownRank) ? knownRank : null;
+      this.failedRank = rank; // backups are picked around it from now on
+      this.markFailed(failedUrl, { activate: false });
+      this.activated = true;
+
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs && !this.closed) {
+        const replacement = this._pickReplacement(failedUrl, rank, Date.now() - start > REPLACEMENT_PATIENCE_MS);
+        if (replacement) return replacement;
+        if (this._allExhausted()) {
+          throw new Error('All NZB candidates exhausted — no more auto-advance options available');
+        }
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+      }
+      throw new Error(this.closed ? 'Auto-Advance session closed' : 'Timed out waiting for a ready NZB');
+    } finally {
+      this.activeWaiters -= 1;
+    }
+  }
+
+  _pickReplacement(failedUrl, failedRank, acceptAnyReady) {
+    // Players ask several times at once, and all of them have to get the same file.
+    const known = this.slots.get(this.replacements.get(failedUrl));
+    if (known?.status === 'ready') return known.data;
+
+    const next = this.candidates
+      .filter((candidate) => !this.failedUrls.has(candidate.downloadUrl))
+      .sort(compareCandidates(failedRank))[0];
+    let slot = next && this.slots.get(next.downloadUrl);
+    if (next && !slot && this.attemptedCount < this.maxAttempts) {
+      this._start(next);
+      return null;
+    }
+    if (!slot || (slot.status !== 'ready' && acceptAnyReady)) {
+      const ready = this._getFirstReadySlot();
+      slot = ready && this.slots.get(ready.downloadUrl);
+    }
+    if (slot?.status !== 'ready') return null;
+    this.replacements.set(failedUrl, slot.data.downloadUrl);
+    return slot.data;
+  }
+
+  /**
    * Mark a URL as failed. Triggers pipeline to fill the next backup.
    * @param {string} downloadUrl
    * @param {object} [options]
@@ -160,7 +236,7 @@ class AutoAdvanceSession extends EventEmitter {
     if (this.closed) return;
     // Avoid duplicates
     if (this.candidates.some((c) => c.downloadUrl === candidate.downloadUrl)) return;
-    this.candidates.push(candidate);
+    this.candidates.push({ rank: this.candidates.length, ...candidate });
     console.log(`[AUTO-ADVANCE] Added verified candidate: ${candidate.title || candidate.downloadUrl}`);
     if (this.activated) this._fillPipeline();
   }
@@ -177,17 +253,6 @@ class AutoAdvanceSession extends EventEmitter {
   }
 
   /**
-   * Move a candidate to the front of the queue (position 0 or cursor position).
-   * Used by top-ranked smart play mode to ensure the best-ranked NZB is processed first.
-   */
-  prioritizeCandidate(downloadUrl) {
-    const idx = this.candidates.findIndex((c) => c.downloadUrl === downloadUrl);
-    if (idx <= this.cursor) return; // already processed or at front
-    const [candidate] = this.candidates.splice(idx, 1);
-    this.candidates.splice(this.cursor, 0, candidate);
-  }
-
-  /**
    * Mark a URL as being processed externally (e.g. prefetch queued to NZBDav).
    * The pipeline will skip this URL but waitForReady won't return it yet.
    */
@@ -196,10 +261,6 @@ class AutoAdvanceSession extends EventEmitter {
     if (existing && existing.status !== 'processing') return; // already in final state
     this.slots.set(downloadUrl, { status: 'processing', data: { downloadUrl, external: true } });
     this.processing.add(downloadUrl);
-    // Advance cursor past this candidate if it's next
-    while (this.cursor < this.candidates.length && this.candidates[this.cursor].downloadUrl === downloadUrl) {
-      this.cursor++;
-    }
   }
 
   /**
@@ -214,10 +275,6 @@ class AutoAdvanceSession extends EventEmitter {
     this.slots.set(downloadUrl, { status: 'ready', data: { downloadUrl, indexerId, external: true } });
     if (!this.readyQueue.includes(downloadUrl)) {
       this.readyQueue.push(downloadUrl);
-    }
-    // Advance cursor past this candidate if it's next
-    while (this.cursor < this.candidates.length && this.candidates[this.cursor].downloadUrl === downloadUrl) {
-      this.cursor++;
     }
   }
 
@@ -257,6 +314,13 @@ class AutoAdvanceSession extends EventEmitter {
     return null;
   }
 
+  // The best candidate that nobody has tried yet.
+  _getNextCandidate() {
+    return this.candidates
+      .filter(({ downloadUrl }) => !this.slots.has(downloadUrl) && !this.failedUrls.has(downloadUrl))
+      .sort(compareCandidates(this.failedRank))[0] || null;
+  }
+
   _allExhausted() {
     if (this.attemptedCount >= this.maxAttempts && this.processing.size === 0) {
       // Reached processing cap and nothing in flight.
@@ -265,7 +329,7 @@ class AutoAdvanceSession extends EventEmitter {
       }
       return true;
     }
-    if (this.cursor < this.candidates.length) return false;
+    if (this._getNextCandidate()) return false;
     if (this.processing.size > 0) return false;
     // All queued, none processing — check if any non-failed ready slots remain
     for (const url of this.readyQueue) {
@@ -291,17 +355,11 @@ class AutoAdvanceSession extends EventEmitter {
   _queueNext() {
     if (this.closed) return;
     if (this.attemptedCount >= this.maxAttempts) return;
-    if (this.cursor >= this.candidates.length) return;
+    const candidate = this._getNextCandidate();
+    if (candidate) this._start(candidate);
+  }
 
-    const candidate = this.candidates[this.cursor];
-    this.cursor++;
-
-    // Skip already processed or failed URLs
-    if (this.slots.has(candidate.downloadUrl) || this.failedUrls.has(candidate.downloadUrl)) {
-      this._queueNext(); // try next
-      return;
-    }
-
+  _start(candidate) {
     this.processing.add(candidate.downloadUrl);
     this.slots.set(candidate.downloadUrl, { status: 'processing' });
     this.attemptedCount += 1;

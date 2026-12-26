@@ -119,6 +119,13 @@ function dedupeResultsByTitle(results, paidTokens = new Set(), mode = 'standard'
       continue;
     }
 
+    // It is the same release, so what one indexer knows about it holds for the other.
+    const indexerLanguages = matchedEntry.result.indexerLanguages || result.indexerLanguages;
+    if (indexerLanguages) {
+      matchedEntry.result.indexerLanguages = indexerLanguages;
+      result.indexerLanguages = indexerLanguages;
+    }
+
     if (candidateIsPaid && !matchedEntry.isPaid) {
       matchedEntry.isPaid = true;
       matchedEntry.fileCount = candidateFiles;

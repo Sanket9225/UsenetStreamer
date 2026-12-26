@@ -2,6 +2,7 @@
 const axios = require('axios');
 const { getPublishMetadataFromResult, areReleasesWithinDays } = require('../utils/publishInfo');
 const { buildProxyAgents } = require('../utils/proxyAgent');
+const { fetchIndexerResults } = require('./newznab');
 
 // Configuration (runtime reloadable)
 let INDEXER_MANAGER = 'prowlarr';
@@ -14,6 +15,9 @@ let INDEXER_MANAGER_BASE_URL = '';
 // from the manager). Blank => direct. Per-indexer proxies live on Direct
 // Newznab rows instead (NEWZNAB_PROXY_<NN>).
 let INDEXER_MANAGER_PROXY = '';
+
+const MANAGER_LIST_TTL_MS = 5 * 60 * 1000;
+let managerIndexerList = null; // { promise, expiresAt }
 
 function reloadConfig() {
   INDEXER_MANAGER = (process.env.INDEXER_MANAGER || 'prowlarr').trim().toLowerCase();
@@ -36,6 +40,7 @@ function reloadConfig() {
   })();
   INDEXER_MANAGER_BASE_URL = INDEXER_MANAGER_URL.replace(/\/+$/, '');
   INDEXER_MANAGER_PROXY = (process.env.INDEXER_MANAGER_PROXY || '').trim();
+  managerIndexerList = null;
 }
 
 reloadConfig();
@@ -63,6 +68,41 @@ function ensureIndexerManagerConfigured() {
   }
 }
 
+async function fetchManagerIndexers() {
+  const request = {
+    timeout: 5000,
+    proxy: false,
+    ...(buildProxyAgents(INDEXER_MANAGER_PROXY, INDEXER_MANAGER_BASE_URL) || {}),
+  };
+  if (isUsingNzbhydra()) {
+    const { data } = await axios.post(`${INDEXER_MANAGER_BASE_URL}/api/stats/indexers`, { apikey: INDEXER_MANAGER_API_KEY }, {
+      ...request, params: { apikey: INDEXER_MANAGER_API_KEY },
+    });
+    return data.filter((entry) => entry.state !== 'DISABLED_USER').map(({ indexer }) => ({ id: indexer, name: indexer }));
+  }
+  const { data } = await axios.get(`${INDEXER_MANAGER_BASE_URL}/api/v1/indexer`, {
+    ...request, headers: { 'X-Api-Key': INDEXER_MANAGER_API_KEY },
+  });
+  return data
+    .filter((entry) => entry.enable && entry.protocol === 'usenet')
+    .map(({ id, name }) => ({ id: String(id), name: name.trim() }));
+}
+
+/**
+ * The usenet indexers that are switched on in the manager. Rejects when it does
+ * not answer, or not with a list.
+ * @returns {Promise<{id: string, name: string}[]>} ids as INDEXER_MANAGER_INDEXERS takes them
+ */
+function listManagerIndexers() {
+  if (INDEXER_MANAGER === 'none' || !INDEXER_MANAGER_BASE_URL) return Promise.resolve([]);
+  if (!managerIndexerList || managerIndexerList.expiresAt < Date.now()) {
+    const list = { promise: fetchManagerIndexers(), expiresAt: Date.now() + MANAGER_LIST_TTL_MS };
+    list.promise.catch(() => { if (managerIndexerList === list) managerIndexerList = null; });
+    managerIndexerList = list;
+  }
+  return managerIndexerList.promise;
+}
+
 // Prowlarr functions
 function buildProwlarrIndexerIdList() {
   if (!INDEXER_MANAGER_INDEXERS) return null;
@@ -71,6 +111,12 @@ function buildProwlarrIndexerIdList() {
     .map((token) => token.trim())
     .filter((token) => token.length > 0);
   return tokens.length > 0 ? tokens : null;
+}
+
+// -1 stands for all usenet indexers.
+function pickProwlarrIndexers(list, ids) {
+  if (!ids || ids.includes('-1')) return list;
+  return list.filter(({ id }) => ids.includes(id));
 }
 
 function buildProwlarrSearchParams(plan) {
@@ -83,7 +129,43 @@ function buildProwlarrSearchParams(plan) {
   };
 }
 
-async function executeProwlarrSearch(plan) {
+/**
+ * Asks every indexer through its own address in Prowlarr, the way Sonarr and
+ * Radarr do. The results are those of Prowlarr's search page, which leaves out
+ * some details, such as the languages.
+ * @param {string[]|null} [indexerIds] - only these, instead of the configured ones
+ * @returns {Promise<{results: object[], errors: string[]}>}
+ */
+async function executeProwlarrSearch(plan, indexerIds = null) {
+  let list;
+  try {
+    list = await listManagerIndexers();
+  } catch (error) {
+    console.warn(`[PROWLARR] No list of indexers (${error.message}), using the search page`);
+    return { results: await executeProwlarrPageSearch(plan), errors: [] };
+  }
+  let indexers = indexerIds ? pickProwlarrIndexers(list, indexerIds) : [];
+  if (indexers.length === 0) indexers = pickProwlarrIndexers(list, buildProwlarrIndexerIdList());
+  console.log('[PROWLARR] Searching', { query: plan.query, indexers: indexers.map(({ name }) => name) });
+
+  const answers = await Promise.allSettled(indexers.map(({ id, name }) => fetchIndexerResults({
+    displayName: name,
+    dedupeKey: Number(id),
+    baseUrl: `${INDEXER_MANAGER_BASE_URL}/${id}/api`,
+    apiKey: INDEXER_MANAGER_API_KEY,
+    proxy: INDEXER_MANAGER_PROXY,
+  }, plan, { extraParams: { limit: PROWLARR_SEARCH_LIMIT, offset: 0 }, useGuidLink: false, timeoutMs: 60000 })));
+
+  const failures = answers.map(({ reason }) => reason).filter(Boolean);
+  // Nobody answered at all: Prowlarr itself is gone.
+  if (failures.length > 0 && failures.length === answers.length && failures.every((error) => error.isAxiosError)) throw failures[0];
+  return {
+    results: answers.flatMap(({ value }) => (value ? value.items : [])).map(({ _sourceType, ...result }) => result),
+    errors: answers.flatMap(({ reason }, index) => (reason ? [`${indexers[index].name}: ${reason.message}`] : [])),
+  };
+}
+
+async function executeProwlarrPageSearch(plan) {
   const params = buildProwlarrSearchParams(plan);
   const urlSearchParams = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
@@ -149,15 +231,16 @@ function applyTokenToHydraParams(token, params) {
   }
 }
 
-function buildHydraSearchParams(plan) {
+function buildHydraSearchParams(plan, indexerNames = null) {
   const params = {
     apikey: INDEXER_MANAGER_API_KEY,
     t: mapHydraSearchType(plan.type),
     o: 'json'
   };
 
-  if (INDEXER_MANAGER_INDEXERS) {
-    params.indexers = INDEXER_MANAGER_INDEXERS;
+  const indexers = indexerNames ? indexerNames.join(',') : INDEXER_MANAGER_INDEXERS;
+  if (indexers) {
+    params.indexers = indexers;
   }
 
   if (INDEXER_MANAGER_CACHE_MINUTES > 0) {
@@ -387,8 +470,8 @@ function normalizeHydraResults(data) {
   return results;
 }
 
-async function executeNzbhydraSearch(plan) {
-  const params = buildHydraSearchParams(plan);
+async function executeNzbhydraSearch(plan, indexerNames = null) {
+  const params = buildHydraSearchParams(plan, indexerNames);
   const url = `${INDEXER_MANAGER_BASE_URL}/api`;
   const response = await axios.get(url, {
     params,
@@ -407,15 +490,15 @@ async function executeNzbhydraSearch(plan) {
   return normalizeHydraResults(response.data);
 }
 
-// Main execution function
-function executeIndexerPlan(plan) {
-  if (INDEXER_MANAGER === 'none') {
-    return Promise.resolve([]);
-  }
-  if (isUsingNzbhydra()) {
-    return executeNzbhydraSearch(plan);
-  }
-  return executeProwlarrSearch(plan);
+/**
+ * Main execution function
+ * @param {string[]|null} [indexerIds] - ids from listManagerIndexers, instead of the configured ones
+ * @returns {Promise<{results: object[], errors: string[]}>}
+ */
+async function executeIndexerPlan(plan, indexerIds = null) {
+  if (INDEXER_MANAGER === 'none') return { results: [], errors: [] };
+  if (isUsingNzbhydra()) return { results: await executeNzbhydraSearch(plan, indexerIds), errors: [] };
+  return executeProwlarrSearch(plan, indexerIds);
 }
 
 // Result annotation
@@ -454,6 +537,7 @@ function canShareDecision(decisionPublishDateMs, candidatePublishDateMs) {
 module.exports = {
   ensureIndexerManagerConfigured,
   executeIndexerPlan,
+  listManagerIndexers,
   annotateIndexerResult,
   canShareDecision,
   isUsingProwlarr,

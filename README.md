@@ -204,7 +204,7 @@ The dashboard and stream routes are protected by secret tokens. Rotate secrets/t
 - **TMDb/TVDb/anime metadata assist:** `TMDB_ENABLED`, `TMDB_API_KEY`, `TMDB_SEARCH_MODE` (`english_only` / `english_and_regional`), `TMDB_SEARCH_LANGUAGES`, `TVDB_ENABLED`, `TVDB_API_KEY`, plus built-in anime ID mapping support.
 - **Daily shows:** `DAILY_SHOWS_ENABLED` (default `true`), `DAILY_SHOWS_IDS` for shows that are not recognized on their own (IMDb IDs, such as `tt0115147,tt3444938`).
 - **Stream protection + health checks:** `NZB_STREAM_PROTECTION`, `NZB_AUTO_ADVANCE_STRATEGY`, `NZB_SMART_PLAY_MODE`, and `NZB_TRIAGE_*` NNTP/triage controls.
-- **Archive-check knobs:** `NZB_TRIAGE_HEALTH_METHOD`, `NZB_TRIAGE_STAT_SAMPLE_COUNT`, and `NZB_TRIAGE_ARCHIVE_SAMPLE_COUNT`.
+- **Archive-check knobs:** `NZB_TRIAGE_STAT_SAMPLE_COUNT` (default `0`) and `NZB_TRIAGE_ARCHIVE_SAMPLE_COUNT` (default `1`): how many extra articles of the first archive part, and how many other parts, a health check looks at. More finds more broken releases, but takes longer.
 
 See `.env.example` for the complete list and defaults.
 

@@ -32,6 +32,8 @@
     /* In profile mode, shared (non-per-profile) sections are force-hidden regardless of
        what the rich builders do to their .hidden class. */
     #configForm.profile-mode .group:not([data-profile-section]) { display: none !important; }
+    /* The default profile searches every indexer that is switched on. */
+    #configForm:not(.profile-mode) .profile-only { display: none !important; }
     /* Shared fields that live inside a per-profile section (e.g. Base URL / Stream Token
        in "Addon Name") stay global — hide them while editing a profile. */
     #configForm.profile-mode .profile-foreign-field { display: none !important; }
@@ -71,7 +73,7 @@
           <input id="profileNameInput" type="text" placeholder="Profile name" maxlength="64" />
           <button type="button" id="deleteProfileBtn" class="secondary">Delete</button>
         </div>
-        <p class="hint" id="profileHint">Profiles share all credentials, indexers, Infinidysk and NNTP settings. They only override sorting/filtering, naming, stream protection, streaming mode, catalog, and addon name. Each profile installs as its own Stremio addon at <code>/&lt;token&gt;/&lt;profile&gt;/manifest.json</code>.</p>
+        <p class="hint" id="profileHint">Profiles share all credentials, Infinidysk and NNTP settings. They only override which indexers to search, sorting/filtering, naming, stream protection, streaming mode, catalog, and addon name. Each profile installs as its own Stremio addon at <code>/&lt;token&gt;/&lt;profile&gt;/manifest.json</code>.</p>
         <p class="hint hidden" id="profileMultiInstallWarning">⚠️ <strong>Install only one profile per Stremio account.</strong> Stremio queries every installed addon on each title, so adding two profiles to the same account runs this addon twice per request — duplicating searches and triage, and slowing results. Use different profiles on different Stremio accounts or devices.</p>
         <p class="hint hidden" id="profileInstallHint"></p>
       </div>
@@ -219,6 +221,13 @@
             <button type="button" class="secondary" data-test="easynews">Test Easynews Login</button>
             <span class="status-message" data-test-status="easynews"></span>
           </div>
+        </section>
+
+        <section class="group profile-only" data-profile-section="Indexers">
+          <h3>Indexers</h3>
+          <p class="hint">Choose where this profile searches, for example only your Spanish indexer. The others are not asked, which also saves their daily requests. With nothing ticked, all of them are searched.</p>
+          <input type="hidden" name="NZB_SEARCH_SOURCES" />
+          <div class="language-checkbox-grid" id="searchSourceOptions"></div>
         </section>
 
         <section class="group" data-profile-section="Sorting &amp; Filters">
