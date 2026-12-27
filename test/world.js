@@ -112,7 +112,7 @@ class Infinidysk {
 }
 
 /**
- * A Newznab indexer. `releases` are { title, size, files }, best first. It answers
+ * A Newznab indexer. `releases` are { title, size, files, guid }, best first. It answers
  * every search with all of them, except those with `byName`: they have no ID, so a
  * search has to consist of words from their name. Accents make no difference.
  */
@@ -148,7 +148,7 @@ class Indexer {
     const words = (text) => (text || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
     const isFound = ({ title, byName }) => !byName
       || (params.has('q') && words(params.get('q')).every((word) => words(title).includes(word)));
-    const items = this.releases.filter(isFound).map(({ title, size = 5e9 }) => `<item><title>${title}</title><guid>${title}</guid>
+    const items = this.releases.filter(isFound).map(({ title, size = 5e9, guid = title }) => `<item><title>${title}</title><guid>${guid}</guid>
       <pubDate>Sat, 12 Dec 2026 10:00:00 +0000</pubDate>
       <enclosure url="${this.url}/nzb/${encodeURIComponent(title)}.nzb" length="${size}" type="application/x-nzb"/></item>`);
     return res.end(`<rss><channel>${items.join('')}</channel></rss>`);

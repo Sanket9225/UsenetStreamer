@@ -775,28 +775,18 @@ function parseSizeValue(value) {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+/** Does this link lead to an NZB file, and not to a page about it? */
 function isLikelyNzb(url) {
   if (!url) return false;
-  const normalized = url.toLowerCase();
-  const hasGetApiParam = (() => {
-    try {
-      const parsed = new URL(url);
-      const t = (parsed.searchParams.get('t') || '').toLowerCase();
-      return t === 'get' || t === 'getnzb';
-    } catch (_) {
-      return /(?:\?|&)t=get(?:&|$)/.test(normalized);
-    }
-  })();
-  return (
-    normalized.includes('.nzb') ||
-    normalized.includes('mode=getnzb') ||
-    normalized.includes('t=getnzb') ||
-    normalized.includes('t=get&') ||
-    normalized.endsWith('t=get') ||
-    normalized.includes('action=getnzb') ||
-    /\bgetnzb\b/.test(normalized) ||
-    hasGetApiParam
-  );
+  let target = String(url);
+  let action = '';
+  try {
+    const { pathname, search, searchParams } = new URL(target);
+    // Without the host: "api.nzb.life" has ".nzb" in its name.
+    target = pathname + search;
+    action = (searchParams.get('t') || '').toLowerCase();
+  } catch (_) { /* not a complete address */ }
+  return action === 'get' || action === 'getnzb' || /\.nzb|\bgetnzb\b|[?&]t=get(?:nzb)?(?:&|$)/i.test(target);
 }
 
 // Most feeds give the size of the release here, some the size of the NZB file.

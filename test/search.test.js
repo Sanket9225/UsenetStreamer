@@ -3,6 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const { startWorld, until } = require('./world');
 const { spellWithoutAccents, matchesStrictSearch } = require('../src/utils/stringUtils');
+const { isLikelyNzb } = require('../src/services/newznab');
 
 const MOVIE = 'tt0000001';
 const SHOW = 'tt0000002';
@@ -143,4 +144,23 @@ test('accents disappear the way they do in release names', () => {
   assert.deepStrictEqual(spellWithoutAccents('Plötzlich'.normalize('NFD'), 'de'), ['Ploetzlich', 'Plotzlich']);
   ['schone grusse', 'schoene gruesse'].forEach((phrase) => assert.ok(matchesStrictSearch('Schöne Grüße', phrase)));
   assert.ok(!matchesStrictSearch('Schöne Grüße 2', 'schoene gruesse'));
+});
+
+test('an indexer with ".nzb" in its address: the NZB is downloaded, not the page about it', async (t) => {
+  const world = await start(t);
+  world.indexer.releases = [{ title: movie('ALPHA'), guid: 'https://api.nzb.life/details/0a1b2c' }];
+  const [stream] = await world.streams('movie', MOVIE);
+  assert.strictEqual((await world.play(stream.url)).status, 206);
+  assert.deepStrictEqual(world.indexer.grabs, [movie('ALPHA')]);
+});
+
+test('links to an NZB file are told from links to a page', () => {
+  const files = [
+    'https://indexer.test/getnzb/0a1b2c.nzb&i=1&r=key', 'https://indexer.test/api?t=get&id=0a1b2c&apikey=key', 'https://indexer.test/api?apikey=key&t=get',
+    'https://indexer.test/api?t=getnzb&id=1', 'https://indexer.test/index.php?mode=getnzb&id=1', 'https://indexer.test/?action=getnzb', 'https://indexer.test/Some.Release.NZB',
+    'https://api.nzb.life/getnzb/0a1b2c.nzb&i=1&r=key', '/getnzb/0a1b2c',
+  ];
+  const pages = ['https://api.nzb.life/details/0a1b2c', 'https://www.nzbindexer.test/details/0a1b2c', 'https://indexer.test/details/0a1b2c', 'https://indexer.test/?t=getinfo', '0a1b2c', '', null];
+  assert.deepStrictEqual(files.filter((url) => !isLikelyNzb(url)), []);
+  assert.deepStrictEqual(pages.filter((url) => isLikelyNzb(url)), []);
 });
