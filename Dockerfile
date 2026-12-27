@@ -16,6 +16,10 @@ RUN apk add --no-cache python3 make g++ xz-dev && \
 # Copy application code
 COPY . .
 
+# Every new connection looks up a name first, and Node does only 4 of these at a
+# time. With slow DNS the others waited until they timed out.
+ENV UV_THREADPOOL_SIZE=16
+
 # Expose the port the addon listens on
 EXPOSE 7000
 
