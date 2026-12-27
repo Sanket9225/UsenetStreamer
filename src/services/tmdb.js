@@ -550,6 +550,7 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
 
   let resolvedTmdbId = tmdbId ? String(tmdbId) : null;
   let mediaType = null;
+  let englishTitle = null;
   let originalTitle = null;
   let originalLanguage = null;
   let releaseYear = null;
@@ -569,6 +570,7 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
 
     resolvedTmdbId = String(findResult.tmdbId);
     mediaType = findResult.mediaType;
+    englishTitle = findResult.title;
     originalTitle = findResult.originalTitle;
     originalLanguage = findResult.originalLanguage;
     releaseYear = findResult.releaseYear;
@@ -595,20 +597,15 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
     })
     : null;
 
-  // findByExternalId returns only the title, language and year; a single
-  // getDetails(en-US) backfills the rest. The else branch above already called
-  // getDetails so this is a cache hit there.
-  try {
-    const details = await getDetails(resolvedTmdbId, mediaType, 'en-US');
-    if (runtimeMinutes === null && Number.isFinite(details?.runtimeMinutes)) {
-      runtimeMinutes = details.runtimeMinutes;
-    }
-    genres = details?.genres || genres;
-    seasonSizes = details?.seasonSizes || seasonSizes;
-    alternativeTitles = (details?.alternativeTitles || []).map((entry) => entry.title).filter(Boolean);
-  } catch (error) {
-    console.warn(`[TMDB] Details backfill failed for ${resolvedTmdbId}:`, error.message);
+  // This one answer has the rest, with the titles in all languages. The else
+  // branch above already asked for it, so there it comes out of the cache.
+  const details = await getDetails(resolvedTmdbId, mediaType, 'en-US');
+  if (runtimeMinutes === null && Number.isFinite(details?.runtimeMinutes)) {
+    runtimeMinutes = details.runtimeMinutes;
   }
+  genres = details?.genres || genres;
+  seasonSizes = details?.seasonSizes || seasonSizes;
+  alternativeTitles = (details?.alternativeTitles || []).map((entry) => entry.title).filter(Boolean);
   const titles = [];
   const seenTitles = new Set();
   const addTitle = (language, title) => {
@@ -639,15 +636,15 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
     'am': 'am-ET', 'fil': 'fil-PH',
   };
 
-  // Step 1: Always fetch original language title (auto-detect)
+  // Step 1: Always include the original language title (auto-detect)
   const originalLocale = langMap[originalLanguage] || `${originalLanguage}-${originalLanguage.toUpperCase()}`;
-  console.log(`[TMDB] Auto-detect: fetching original language [${originalLanguage}] as ${originalLocale}`);
+  console.log(`[TMDB] Auto-detect: original language [${originalLanguage}] as ${originalLocale}`);
   
-  // Step 2: Determine all languages to fetch
-  const languagesToFetch = [];
+  // Step 2: Determine all languages to search with
+  const locales = [];
   const pushLocale = (locale) => {
-    if (locale && !languagesToFetch.includes(locale)) {
-      languagesToFetch.push(locale);
+    if (locale && !locales.includes(locale)) {
+      locales.push(locale);
     }
   };
 
@@ -665,28 +662,18 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
     TMDB_SEARCH_LANGUAGES.forEach((locale) => pushLocale(locale));
   }
   
-  console.log(`[TMDB] Fetching ${languagesToFetch.length} language(s) in parallel:`, languagesToFetch);
-  
-  // Step 3: Fetch all languages in parallel
-  const fetchPromises = languagesToFetch.map(async (language) => {
-    try {
-      const details = await getDetails(resolvedTmdbId, mediaType, language);
-      if (details?.title) {
-        const normalizedTitle = details.title.trim();
-        if (normalizedTitle) return { language, title: normalizedTitle };
-      }
-    } catch (error) {
-      console.error(`[TMDB] Error fetching title in ${language}:`, error.message);
-    }
-    return null;
+  // Step 3: Add their titles. Where TMDb has none, the original one stands in.
+  const titleIn = (locale) => {
+    if (locale === 'en-US') return details?.title || englishTitle;
+    return details?.translations.find((entry) => `${entry.iso_639_1}-${entry.iso_3166_1}` === locale)?.title;
+  };
+  locales.forEach((locale) => {
+    const title = titleIn(locale)?.trim();
+    if (title) addTitle(locale, title);
+    else if (originalTitle) addTitle(originalLanguage, originalTitle);
   });
-  
-  const fetchedTitles = await Promise.all(fetchPromises);
-  
-  // Step 4: Add unique titles to result
-  fetchedTitles.filter(Boolean).forEach(({ language, title }) => addTitle(language, title));
 
-  // Step 5: Include original title only when not in english-only mode
+  // Step 4: Include original title only when not in english-only mode
   if (TMDB_SEARCH_MODE !== 'english_only' && originalTitle) addTitle(originalLanguage, originalTitle);
 
   const seasonEpisodes = await seasonEpisodesPromise;

@@ -99,8 +99,10 @@ const translated = (language, title) => ({
   TMDB_SEARCH_LANGUAGES: language,
   TEST_TMDB: JSON.stringify({
     [`/find/${MOVIE}`]: { movie_results: [{ id: 7, title: 'Mock Movie', original_title: 'Mock Movie', original_language: 'en', release_date: '2024-01-01' }] },
-    '/movie/7 en-US': { id: 7, title: 'Mock Movie', original_title: 'Mock Movie', original_language: 'en', release_date: '2024-01-01' },
-    [`/movie/7 ${language}`]: { id: 7, title, original_title: 'Mock Movie', original_language: 'en', release_date: '2024-01-01' },
+    '/movie/7 en-US': {
+      id: 7, title: 'Mock Movie', original_title: 'Mock Movie', original_language: 'en', release_date: '2024-01-01',
+      translations: { translations: [{ iso_639_1: language.slice(0, 2), iso_3166_1: language.slice(3), data: { title } }] },
+    },
   }),
 });
 

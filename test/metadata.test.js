@@ -9,7 +9,7 @@ const GB = 1e9;
 const TMDB_ENV = { TMDB_ENABLED: 'true', TMDB_API_KEY: 'test-key', TMDB_SEARCH_MODE: 'english_only' };
 
 // A TMDb whose show has no runtime of its own, as nearly all of them.
-function fakeTmdb(t, { blockedHost = null } = {}) {
+function fakeTmdb(t, { blockedHost = null, details = {} } = {}) {
   const requests = [];
   t.mock.method(axios, 'get', async (url) => {
     const { host, pathname } = new URL(url);
@@ -22,7 +22,7 @@ function fakeTmdb(t, { blockedHost = null } = {}) {
     if (pathname === '/3/tv/7/season/2') {
       return reply({ episodes: [{ episode_number: 1, runtime: 60 }, { episode_number: 2, runtime: 40 }, { episode_number: 3, runtime: null }, { episode_number: 4, runtime: 50 }] });
     }
-    if (pathname === '/3/tv/7') return reply({ id: 7, name: 'Mock Show', original_name: 'Mock Show', original_language: 'en', first_air_date: '2020-01-01', episode_run_time: [] });
+    if (pathname === '/3/tv/7' && details) return reply({ id: 7, name: 'Mock Show', original_name: 'Mock Show', original_language: 'en', first_air_date: '2020-01-01', episode_run_time: [], ...details });
     return { status: 404, data: null };
   });
   const tmdb = require('../src/services/tmdb');
@@ -46,6 +46,22 @@ test('episodes get their own runtime, or the median of the season', (t) => withE
   assert.strictEqual(unknown.runtimeMinutes, null);
   assert.strictEqual(unknown.originalTitle, 'Mock Show');
 }));
+
+test('one answer of TMDb has the titles in all languages', async (t) => {
+  const find = async (mode, languages, details) => withEnv({ ...TMDB_ENV, TMDB_SEARCH_MODE: mode, TMDB_SEARCH_LANGUAGES: languages }, async () => {
+    const { tmdb, requests } = fakeTmdb(t, { details });
+    const { titles } = await lookup(tmdb, 2, 1);
+    t.mock.restoreAll();
+    return [titles.map(({ language, asciiTitle }) => `${language} ${asciiTitle}`), requests.filter((url) => url.endsWith('/tv/7')).length];
+  });
+  const translation = (locale, name) => ({ iso_639_1: locale.slice(0, 2), iso_3166_1: locale.slice(3), data: { name } });
+  const details = { translations: { translations: [translation('de-DE', 'Größe'), translation('fr-FR', 'Été'), translation('en-US', '')] } };
+  assert.deepStrictEqual(await find('english_and_regional', 'de-DE,fr-FR', details), [['en-US Mock Show', 'de-DE Groesse', 'de-DE Grosse', 'fr-FR Ete'], 1]);
+  // Nothing in Danish: the original title stands in, and is not listed twice.
+  assert.deepStrictEqual(await find('english_only', 'da-DK', details), [['en-US Mock Show'], 1]);
+  // Without that answer the search still has the title that came with the ID.
+  assert.deepStrictEqual((await find('english_only', 'de-DE', null))[0], ['en-US Mock Show']);
+});
 
 test('a TMDb address that cuts connections is left for the other one', (t) => withEnv(TMDB_ENV, async () => {
   const { tmdb, requests } = fakeTmdb(t, { blockedHost: 'api.themoviedb.org' });
