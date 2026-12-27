@@ -2,6 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 const { startWorld, until } = require('./world');
+const { spellWithoutAccents, matchesStrictSearch } = require('../src/utils/stringUtils');
 
 const MOVIE = 'tt0000001';
 const SHOW = 'tt0000002';
@@ -88,4 +89,56 @@ test('a file that is already in Infinidysk is sorted among the checked releases'
   world.indexer.releases[0].files = [{ name: `${broken}.mkv`, missing: [1, 2, 3] }];
   world.infinidysk.addJob(ready, 'Movies');
   assert.deepStrictEqual(titles(await world.streams('movie', MOVIE)), [good, ready, last, broken]);
+});
+
+// A movie with a name of its own in another language, as TMDb describes it.
+const translated = (language, title) => ({
+  TMDB_ENABLED: 'true',
+  TMDB_API_KEY: 'test-key',
+  TMDB_SEARCH_MODE: 'english_and_regional',
+  TMDB_SEARCH_LANGUAGES: language,
+  TEST_TMDB: JSON.stringify({
+    [`/find/${MOVIE}`]: { movie_results: [{ id: 7, title: 'Mock Movie', original_title: 'Mock Movie', original_language: 'en', release_date: '2024-01-01' }] },
+    '/movie/7 en-US': { id: 7, title: 'Mock Movie', original_title: 'Mock Movie', original_language: 'en', release_date: '2024-01-01' },
+    [`/movie/7 ${language}`]: { id: 7, title, original_title: 'Mock Movie', original_language: 'en', release_date: '2024-01-01' },
+  }),
+});
+
+test('a German name is found however a release spells its umlauts', async (t) => {
+  const world = await start(t, translated('de-DE', 'Mock Löwe - Plötzlich groß!'));
+  const names = ['Mock.Loewe.Ploetzlich.gross.2024.German.1080p.WEB.x264-ALPHA', 'Mock.Lowe.Plotzlich.gross.2024.1080p.WEB.x264-BRAVO'];
+  const others = ['Mock.Loewe.Ploetzlich.klein.2024.German.1080p.WEB.x264-CHARLIE'];
+  world.indexer.releases = [...names, ...others].map((title, index) => ({ title, size: (9 - index) * 1e9, byName: true }));
+  assert.deepStrictEqual(titles(await world.streams('movie', MOVIE)), names);
+  assert.deepStrictEqual(
+    world.indexer.searches.map(({ q }) => q).filter(Boolean).sort(),
+    ['Mock Loewe Ploetzlich gross 2024', 'Mock Lowe Plotzlich gross 2024', 'Mock Movie 2024'],
+  );
+});
+
+test('a release that keeps its accents counts as the same name', async (t) => {
+  const world = await start(t, translated('sv-SE', 'Män som hatar bio'));
+  world.indexer.releases = ['Män.som.hatar.bio.2024.1080p.WEB.x264-ALPHA', 'Man.som.hatar.bio.2024.1080p.WEB.x264-BRAVO']
+    .map((title, index) => ({ title, size: (9 - index) * 1e9, byName: true }));
+  assert.strictEqual((await world.streams('movie', MOVIE)).length, 2);
+  assert.deepStrictEqual(world.indexer.searches.map(({ q }) => q).filter(Boolean).sort(), ['Man som hatar bio 2024', 'Mock Movie 2024']);
+});
+
+test('accents disappear the way they do in release names', () => {
+  const cases = [
+    ['de-DE', 'Schöne Grüße für Jäger', ['Schoene Gruesse fuer Jaeger', 'Schone Grusse fur Jager']],
+    ['de', 'Die weiße Straße', ['Die weisse Strasse']],
+    ['da-DK', 'Så længe dagen går', ['Saa laenge dagen gaar', 'Sa laenge dagen gar']],
+    ['no', 'Den røde døren', ['Den roede doeren', 'Den rode doren']],
+    ['sv-SE', 'Män från skogen', ['Man fran skogen']],
+    ['pl-PL', 'Miły żółw', ['Mily zolw']],
+    ['tr-TR', 'Ağır taşlı yol', ['Agir tasli yol']],
+    ['en-US', 'Æther Café', ['Aether Cafe']],
+    ['fr-FR', 'L’été de Noël', ['L’ete de Noel']],
+  ];
+  cases.forEach(([language, title, spellings]) => assert.deepStrictEqual(spellWithoutAccents(title, language), spellings));
+  // The dots can arrive as a letter of their own.
+  assert.deepStrictEqual(spellWithoutAccents('Plötzlich'.normalize('NFD'), 'de'), ['Ploetzlich', 'Plotzlich']);
+  ['schone grusse', 'schoene gruesse'].forEach((phrase) => assert.ok(matchesStrictSearch('Schöne Grüße', phrase)));
+  assert.ok(!matchesStrictSearch('Schöne Grüße 2', 'schoene gruesse'));
 });

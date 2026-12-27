@@ -5,6 +5,7 @@ const { toBoolean } = require('../utils/config');
 const { parseReleaseMetadata } = require('./metadata/releaseParser');
 const {
   cleanSearchTitle,
+  spellWithoutAccents,
   sanitizeStrictSearchPhrase,
   matchesStrictSearch,
   normaliseTitle,
@@ -104,10 +105,10 @@ function getShortName(title) {
 /** All names a release of the show can have. */
 function collectNames({ title, tmdb, cinemeta }) {
   const names = new Map();
-  const add = (name, language) => {
-    const cleaned = cleanSearchTitle(name, language);
+  const add = (name, language) => spellWithoutAccents(name, language).forEach((spelling) => {
+    const cleaned = cleanSearchTitle(spelling, language);
     if (/[a-z]{2}/i.test(cleaned) && !/[^\x00-\x7F]/.test(cleaned)) names.set(cleaned.toLowerCase(), cleaned);
-  };
+  });
   add(title);
   (tmdb?.titles || []).forEach((entry) => add(entry.title, entry.language));
   add(tmdb?.originalTitle, tmdb?.originalLanguage);

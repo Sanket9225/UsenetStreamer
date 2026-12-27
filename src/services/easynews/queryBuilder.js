@@ -1,4 +1,4 @@
-const { foldAccents, cleanSearchTitle } = require('../../utils/stringUtils');
+const { spellWithoutAccents, cleanSearchTitle } = require('../../utils/stringUtils');
 
 function appendEpisodeSuffix(title, { type, releaseYear, seasonNum, episodeNum }) {
   if (!title) return '';
@@ -51,9 +51,9 @@ function buildEasynewsSearchParams({
   // so we compare the ASCII result against the original character count, not itself.
   const tryAdd = (rawTitle, alreadyHasSuffix = false, originalTitle = null, lang = null) => {
     if (!rawTitle) return;
-    // Fold accents first (Café→Cafe, Über→Ueber) so the query matches the ASCII
-    // form release names use, then ASCII-normalize for anything left.
-    let normalized = normalizeToAscii(foldAccents(rawTitle.trim()));
+    // Accents go the way they do in release names (Café→Cafe, Über→Ueber), and
+    // letters of other alphabets are dropped.
+    let normalized = normalizeToAscii(spellWithoutAccents(rawTitle.trim(), lang)[0]);
     if (!normalized) return;
     // Skip if ASCII normalization destroyed too much of the original title
     // (e.g. CJK → sparse ASCII). Measured BEFORE punctuation cleaning so the

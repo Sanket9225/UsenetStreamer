@@ -1,6 +1,7 @@
 // TMDb service - Localized title fetching for improved search
 const axios = require('axios');
 const https = require('https');
+const { normalizeToAscii, spellWithoutAccents } = require('../utils/stringUtils');
 
 // Disable keep-alive to force fresh connections and avoid stale-socket ECONNRESET
 const tmdbHttpsAgent = new https.Agent({ keepAlive: false });
@@ -122,18 +123,6 @@ function getConfig() {
 function languageNameToLocale(languageName) {
   if (!languageName) return null;
   return LANGUAGE_TO_TMDB_LOCALE[languageName] || null;
-}
-
-/**
- * Normalize text to ASCII (strip diacritics)
- */
-function normalizeToAscii(text) {
-  if (!text) return '';
-  return text
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^\x00-\x7F]/g, '')
-    .trim();
 }
 
 function normalizeSearchText(text) {
@@ -541,8 +530,9 @@ function summarizeSeasonRuntimes(runtimes, episodeNumber) {
  * @param {string} options.imdbId - IMDb ID
  * @param {string} options.type - 'movie' or 'series'
  * @param {{season: number, episode: number}} [options.requestedEpisode]
- * @returns {Promise<object>} - { tmdbId, mediaType, originalTitle, titles: [{language, title, year}], year,
- *   airDate, genres, seasonSizes, alternativeTitles }; `airDate` is the requested episode's
+ * @returns {Promise<object>} - { tmdbId, mediaType, originalTitle, titles: [{language, title, asciiTitle}], year,
+ *   airDate, genres, seasonSizes, alternativeTitles }; `airDate` is the requested episode's. A title that
+ *   releases spell in two ways is listed twice.
  */
 async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = null }) {
   if (!isConfigured()) {
@@ -621,6 +611,16 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
   }
   const titles = [];
   const seenTitles = new Set();
+  const addTitle = (language, title) => {
+    spellWithoutAccents(title, language).forEach((spelling) => {
+      const asciiTitle = normalizeToAscii(spelling);
+      const key = `${title}|${asciiTitle}`.toLowerCase();
+      if (seenTitles.has(key)) return;
+      seenTitles.add(key);
+      titles.push({ language, title, asciiTitle });
+      console.log(`[TMDB] ${language} title: "${title}"`, { searchedAs: asciiTitle });
+    });
+  };
 
   // Language map for 2-letter to locale conversion
   const langMap = {
@@ -673,13 +673,7 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
       const details = await getDetails(resolvedTmdbId, mediaType, language);
       if (details?.title) {
         const normalizedTitle = details.title.trim();
-        if (normalizedTitle) {
-          return {
-            language,
-            title: normalizedTitle,
-            asciiTitle: normalizeToAscii(normalizedTitle),
-          };
-        }
+        if (normalizedTitle) return { language, title: normalizedTitle };
       }
     } catch (error) {
       console.error(`[TMDB] Error fetching title in ${language}:`, error.message);
@@ -690,24 +684,10 @@ async function getMetadataAndTitles({ imdbId, tmdbId, type, requestedEpisode = n
   const fetchedTitles = await Promise.all(fetchPromises);
   
   // Step 4: Add unique titles to result
-  fetchedTitles.forEach((titleObj) => {
-    if (titleObj && !seenTitles.has(titleObj.title.toLowerCase())) {
-      seenTitles.add(titleObj.title.toLowerCase());
-      titles.push(titleObj);
-      console.log(`[TMDB] ${titleObj.language} title: "${titleObj.title}"`);
-    }
-  });
+  fetchedTitles.filter(Boolean).forEach(({ language, title }) => addTitle(language, title));
 
   // Step 5: Include original title only when not in english-only mode
-  if (TMDB_SEARCH_MODE !== 'english_only' && originalTitle && !seenTitles.has(originalTitle.toLowerCase())) {
-    seenTitles.add(originalTitle.toLowerCase());
-    titles.push({
-      language: originalLanguage,
-      title: originalTitle,
-      asciiTitle: normalizeToAscii(originalTitle),
-    });
-    console.log(`[TMDB] Added original title: "${originalTitle}"`);
-  }
+  if (TMDB_SEARCH_MODE !== 'english_only' && originalTitle) addTitle(originalLanguage, originalTitle);
 
   const seasonEpisodes = await seasonEpisodesPromise;
   const seasonRuntimes = summarizeSeasonRuntimes(seasonEpisodes?.runtimes, requestedEpisode?.episode);

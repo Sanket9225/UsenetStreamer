@@ -5,6 +5,7 @@ const fsp = require('fs/promises');
 const path = require('path');
 const axios = require('axios');
 const https = require('https');
+const { stripAccents } = require('../utils/stringUtils');
 
 const DATA_DIR = path.join(__dirname, '..', '..', 'cache', 'anime_db');
 
@@ -253,14 +254,12 @@ function collectTitles(idType, id, fribbMapping, kitsuEntry) {
 }
 
 /**
- * Normalize text to ASCII for search queries (same as tmdb.js normalizeToAscii).
+ * Normalize text to ASCII for search queries.
  * Also strips apostrophes/quotes since Usenet/torrent release names never use them.
  */
 function normalizeToAscii(text) {
   if (!text) return '';
-  return text
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')  // strip combining diacritics
+  return stripAccents(text)
     .replace(/[^a-zA-Z0-9\s-]/g, '')  // keep only alphanumeric, spaces, hyphens
     .replace(/\s{2,}/g, ' ')           // collapse multiple spaces
     .trim();

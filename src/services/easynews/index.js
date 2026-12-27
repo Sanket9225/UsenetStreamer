@@ -1,7 +1,14 @@
 const axios = require('axios');
 const { parseTorrentTitle } = require('../../utils/lib/parse-torrent-title/index.js');
 const { stripTrailingSlashes, toBoolean } = require('../../utils/config');
-const { foldAccents } = require('../../utils/stringUtils');
+const {
+  TITLE_SIMILARITY_THRESHOLD,
+  sanitizeStrictSearchPhrase,
+  matchesStrictSearch,
+  normaliseTitle,
+  levenshteinRatio,
+  titleSimilarityCheck,
+} = require('../../utils/stringUtils');
 const { isReleaseOfDay } = require('../airDates');
 
 const EASYNEWS_BASE_URL = 'https://members.easynews.com';
@@ -83,103 +90,12 @@ function buildAuthConfig(override = null) {
   };
 }
 
-function sanitizePhrase(text) {
-  if (!text) return '';
-  const working = foldAccents(text)
-    .replace(/&/g, ' and ')
-    // Slash/backslash are word separators (e.g. "A/B" → "a b"), not
-    // characters to delete — otherwise the phrase collapses to "ab" and
-    // never matches dotted release names. Mirrors sanitizeStrictSearchPhrase.
-    .replace(/[\.\-_:/\\\s]+/g, ' ')
-    // Accents already folded to ASCII above; drop the À-ÿ allowance.
-    .replace(/[^\w\s]/g, '')
-    .toLowerCase()
-    .trim();
-  return working;
-}
-
 function tokenize(text) {
   if (!text) return [];
   return text
     .toLowerCase()
     .split(TOKEN_SPLIT_REGEX)
     .filter((token) => token.length > 1 && !STOPWORDS.has(token));
-}
-
-function matchesStrict(title, strictPhrase) {
-  if (!strictPhrase) return true;
-  const candidate = sanitizePhrase(title);
-  if (!candidate) return false;
-  if (candidate === strictPhrase) return true;
-  const candidateTokens = candidate.split(' ');
-  const phraseTokens = strictPhrase.split(' ');
-  if (!phraseTokens.length) return true;
-  // Nothing before first query token, nothing after last query token, gaps allowed in between
-  if (candidateTokens[0] !== phraseTokens[0]) return false;
-  if (candidateTokens[candidateTokens.length - 1] !== phraseTokens[phraseTokens.length - 1]) return false;
-  let candidateIdx = 1;
-  for (let i = 1; i < phraseTokens.length; i += 1) {
-    const token = phraseTokens[i];
-    let found = false;
-    while (candidateIdx < candidateTokens.length) {
-      if (candidateTokens[candidateIdx] === token) {
-        found = true;
-        candidateIdx += 1;
-        break;
-      }
-      candidateIdx += 1;
-    }
-    if (!found) return false;
-  }
-  return true;
-}
-
-// --- Levenshtein-based title similarity (catches false positives like a short title vs a longer one sharing a word) ---
-
-const TITLE_SIMILARITY_THRESHOLD = 0.85;
-
-function normaliseTitle(text) {
-  if (!text) return '';
-  // Use the shared accent fold (umlaut digraphs + diacritic strip) so this
-  // matches stringUtils.normaliseTitle \u2014 otherwise German titles ("\u00dcber"\u2192"uber"
-  // here vs "ueber" from a release) fall below the similarity threshold.
-  return foldAccents(String(text).replace(/&/g, 'and'))
-    .replace(/[^\p{L}\p{N}]/gu, '')
-    .toLowerCase();
-}
-
-function levenshteinDistance(a, b) {
-  const m = a.length;
-  const n = b.length;
-  if (m === 0) return n;
-  if (n === 0) return m;
-  let prev = new Array(n + 1);
-  let curr = new Array(n + 1);
-  for (let j = 0; j <= n; j++) prev[j] = j;
-  for (let i = 1; i <= m; i++) {
-    curr[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
-    }
-    [prev, curr] = [curr, prev];
-  }
-  return prev[n];
-}
-
-function levenshteinRatio(a, b) {
-  const maxLen = Math.max(a.length, b.length);
-  if (maxLen === 0) return 1;
-  return 1 - levenshteinDistance(a, b) / maxLen;
-}
-
-function titleSimilarityCheck(candidateParsedTitle, queryParsedTitle) {
-  if (!candidateParsedTitle || !queryParsedTitle) return true;
-  const normCandidate = normaliseTitle(candidateParsedTitle);
-  const normQuery = normaliseTitle(queryParsedTitle);
-  if (!normCandidate || !normQuery) return true;
-  if (normCandidate === normQuery) return true;
-  return levenshteinRatio(normCandidate, normQuery) >= TITLE_SIMILARITY_THRESHOLD;
 }
 
 function parseDurationSeconds(raw) {
@@ -444,10 +360,10 @@ function filterAndMap(jsonData, options) {
       } catch (_) { /* use raw title */ }
 
       const strictTitlePhrase = queryMeta?.title
-        ? sanitizePhrase(queryMeta.title)
+        ? sanitizeStrictSearchPhrase(queryMeta.title)
         : strictPhrase;
 
-      if (!matchesStrict(parsedCandidateTitle, strictTitlePhrase)) {
+      if (!matchesStrictSearch(parsedCandidateTitle, strictTitlePhrase)) {
         if (debugEnabled) {
           console.log('[EASYNEWS] Strict match failed', {
             title,
@@ -685,7 +601,7 @@ async function searchEasynews(options = {}) {
     return items.filter((item) => isReleaseOfDay(item.title, airDateSearch, { checkName: true })).map(buildResult);
   }
   const strict = strictMode && !specialTextOnly && !EASYNEWS_SAFE_TEXT_MODE;
-  const strictPhrase = strict ? sanitizePhrase(query) : '';
+  const strictPhrase = strict ? sanitizeStrictSearchPhrase(query) : '';
   const queryTokens = strict ? tokenize(query) : [];
   const queryMeta = strict ? buildQueryMeta({ rawQuery: query, year, season, episode }) : null;
   const minBytes = EASYNEWS_MIN_SIZE_BYTES;
